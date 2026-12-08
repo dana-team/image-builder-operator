@@ -36,6 +36,6 @@ imageBuildPolicy:
     succeededLimit: 10
     failedLimit: 5
 
-onCommit:
-  # -- Enable OnCommit webhook triggers and associated service.
+onPush:
+  # -- Enable OnPush webhook triggers and associated service.
   enabled: false

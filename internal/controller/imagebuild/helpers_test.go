@@ -20,6 +20,7 @@ import (
 const (
 	absentStrategyName   = "absent-strategy"
 	outputImageRepo      = "registry.example.com/team/app"
+	outputImageV123      = outputImageRepo + ":v1.2.3"
 	existingBuildRunName = "existing-br"
 )
 
@@ -96,7 +97,7 @@ func newImageBuild(name, namespace string) *buildv1alpha1.ImageBuild {
 				Type: buildv1alpha1.ImageBuildSourceTypeGit,
 				Git:  buildv1alpha1.ImageBuildGitSource{URL: "https://example.invalid/repo.git"},
 			},
-			Output: buildv1alpha1.ImageBuildOutput{Image: outputImageRepo},
+			Output: buildv1alpha1.ImageBuildOutput{Image: outputImageRepo + ":latest"},
 		},
 	}
 }

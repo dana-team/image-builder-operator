@@ -1,11 +1,11 @@
-# Git webhook user guide (OnCommit)
+# Git webhook user guide (OnPush)
 
 Use this guide to configure GitHub or GitLab webhooks to trigger `ImageBuild`
 rebuilds on push events.
 
 ## Prerequisites
 
-- Operator deployed with `onCommit.enabled=true`.
+- Operator deployed with `onPush.enabled=true`.
 - Webhook endpoint reachable over HTTPS.
 - A Git repository you control (GitHub or GitLab).
 
@@ -27,7 +27,7 @@ Use the public HTTPS URL for that service when configuring your Git provider.
 
 Create a Kubernetes Secret that stores the webhook token from your Git provider.
 This Secret must be referenced by your `ImageBuild` via
-`spec.onCommit.webhookSecretRef`.
+`spec.onPush.webhookSecretRef`.
 
 ```bash
 kubectl create secret generic git-webhook-secret \
@@ -45,8 +45,8 @@ metadata:
   namespace: <imagebuild-namespace>
 spec:
   rebuild:
-    mode: OnCommit
-  onCommit:
+    mode: OnPush
+  onPush:
     webhookSecretRef:
       name: git-webhook-secret
       key: token
@@ -55,8 +55,15 @@ spec:
 
 ## Expected outcome
 
-On each push to the configured repository and branch:
+Authenticated pushes to the configured repository trigger builds when the ref
+matches the configured source branch or is a Git tag with a valid container
+image tag. Branch builds use the event commit and publish to the tag in
+`spec.output.image`; Git tag builds use the event commit and publish under the
+Git tag in the same repository. Either trigger may target the configured tag,
+and registry policy decides whether it can be replaced.
 
-- The webhook is delivered to the operator.
-- The matching `ImageBuild` triggers a rebuild.
+Duplicate deliveries for the same ref and commit are ignored while queued,
+building, or among the 100 most recently completed events. Distinct events are
+queued in arrival order. Each `ImageBuild` holds up to 100 pending events; when
+full, the endpoint returns HTTP 503 so the provider retries.
 

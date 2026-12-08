@@ -18,8 +18,10 @@ const (
 	ReasonBuildRunSucceeded       = "BuildRunSucceeded"
 	ReasonBuildRunFailed          = "BuildRunFailed"
 
-	ReasonOnCommitDisabled        = "OnCommitDisabled"
+	ReasonOnPushDisabled          = "OnPushDisabled"
 	ReasonWebhookSecretMissing    = "WebhookSecretMissing"
 	ReasonWebhookSecretInvalidKey = "WebhookSecretInvalidKey"
-	ReasonOnCommitBuildTriggered  = "OnCommitBuildTriggered"
+	ReasonOnPushBuildTriggered    = "OnPushBuildTriggered"
+	ReasonInvalidOutputImage      = "InvalidOutputImage"
+	ReasonInvalidRebuildRequest   = "InvalidRebuildRequest"
 )

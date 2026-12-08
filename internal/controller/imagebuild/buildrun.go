@@ -142,11 +142,23 @@ func (r *Reconciler) recordBuildSpec(ib *buildv1alpha1.ImageBuild) error {
 // computeLatestImage returns the image reference for a successful BuildRun,
 // preferring digest over tag; returns empty if neither is available.
 func computeLatestImage(ib *buildv1alpha1.ImageBuild, br *shipwright.BuildRun) string {
-	if br.Status.Output != nil && br.Status.Output.Digest != "" {
-		return ib.Spec.Output.Image + "@" + br.Status.Output.Digest
+	image := ib.Spec.Output.Image
+	if br.Status.BuildSpec != nil && br.Status.BuildSpec.Output.Image != "" {
+		image = br.Status.BuildSpec.Output.Image
 	}
-	if isTagOrDigestPresent(ib.Spec.Output.Image) {
-		return ib.Spec.Output.Image
+	if br.Spec.Output != nil && br.Spec.Output.Image != "" {
+		image = br.Spec.Output.Image
+	}
+	if br.Status.Output != nil && br.Status.Output.Digest != "" {
+		if parsed, err := distref.ParseAnyReference(image); err == nil {
+			if _, digested := parsed.(distref.Digested); digested {
+				return image
+			}
+		}
+		return image + "@" + br.Status.Output.Digest
+	}
+	if isTagOrDigestPresent(image) {
+		return image
 	}
 	return ""
 }
@@ -170,6 +182,21 @@ func newBuildRun(ib *buildv1alpha1.ImageBuild, counter int64) *shipwright.BuildR
 
 func buildRunNameFor(ib *buildv1alpha1.ImageBuild, counter int64) string {
 	return fmt.Sprintf("%s-buildrun-%d", ib.Name, counter)
+}
+
+func validateOutputImage(image string) error {
+	named, err := distref.ParseNormalizedNamed(image)
+	if err != nil {
+		return fmt.Errorf("%w %q: %w", errInvalidOutputImage, image, err)
+	}
+	tagged, ok := named.(distref.Tagged)
+	if !ok || distref.TagRegexp.FindString(tagged.Tag()) != tagged.Tag() {
+		return fmt.Errorf("%w %q: missing valid tag", errInvalidOutputImage, image)
+	}
+	if _, ok := named.(distref.Digested); ok {
+		return fmt.Errorf("%w %q: digest-only references are not writable", errInvalidOutputImage, image)
+	}
+	return nil
 }
 
 func nextCounter(current int64) int64 {

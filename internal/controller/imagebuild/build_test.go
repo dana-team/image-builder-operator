@@ -17,6 +17,7 @@ import (
 const (
 	imageBuildName = "test-ib"
 	namespace      = "test-ns"
+	tagRef         = "refs/tags/v1.2.3"
 )
 
 func TestNewBuild(t *testing.T) {
@@ -61,6 +62,34 @@ func TestNewBuild(t *testing.T) {
 		require.Equal(t, cloneSecretName, *build.Spec.Source.Git.CloneSecret)
 		require.NotNil(t, build.Spec.Output.PushSecret)
 		require.Equal(t, pushSecretName, *build.Spec.Output.PushSecret)
+	})
+
+	t.Run("uses pending release trigger inputs", func(t *testing.T) {
+		ib := newImageBuild(imageBuildName, namespace)
+		ib.Spec.Source.Git.Revision = "main"
+		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: []buildv1alpha1.ImageBuildOnPushEvent{{Ref: tagRef, CommitSHA: commitSHA}},
+		}
+		r, _ := newReconciler(t, ib)
+		build := r.newBuild(ib, policy, absentStrategyName)
+
+		require.Equal(t, commitSHA, *build.Spec.Source.Git.Revision)
+		require.Equal(t, "registry.example.com/team/app:v1.2.3", build.Spec.Output.Image)
+	})
+
+	t.Run("branch trigger uses event commit and configured tag", func(t *testing.T) {
+		ib := newImageBuild(imageBuildName, namespace)
+		ib.Spec.Source.Git.Revision = "main"
+		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: []buildv1alpha1.ImageBuildOnPushEvent{{Ref: "refs/heads/main", CommitSHA: commitSHA}},
+		}
+		r, _ := newReconciler(t, ib)
+		build := r.newBuild(ib, policy, absentStrategyName)
+
+		require.Equal(t, commitSHA, *build.Spec.Source.Git.Revision)
+		require.Equal(t, ib.Spec.Output.Image, build.Spec.Output.Image)
 	})
 
 	t.Run("excludes optional fields when not specified", func(t *testing.T) {

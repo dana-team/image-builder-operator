@@ -31,8 +31,8 @@ const ImageBuildSourceTypeGit ImageBuildSourceType = "Git"
 type ImageBuildRebuildMode string
 
 const (
-	// ImageBuildRebuildModeOnCommit rebuilds the image when the desired spec changes or when a new commit is pushed.
-	ImageBuildRebuildModeOnCommit ImageBuildRebuildMode = "OnCommit"
+	// ImageBuildRebuildModeOnPush rebuilds the image when a matching Git push is received.
+	ImageBuildRebuildModeOnPush ImageBuildRebuildMode = "OnPush"
 )
 
 // ImageBuildFileMode indicates whether a Dockerfile/Containerfile is expected in the source.
@@ -54,6 +54,8 @@ type ImageBuildFile struct {
 }
 
 // ImageBuildSpec defines the desired state of an ImageBuild.
+// +kubebuilder:validation:XValidation:rule="!has(self.output.image) || !self.output.image.contains('@')",message="output.image must be a writable image reference without a digest"
+// +kubebuilder:validation:XValidation:rule="self.output.image.matches('^[^@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')",message="output.image must include a valid writable image tag"
 type ImageBuildSpec struct {
 	// Source refers to the location where the source code is.
 	Source ImageBuildSource `json:"source"`
@@ -69,8 +71,8 @@ type ImageBuildSpec struct {
 	Output ImageBuildOutput `json:"output"`
 
 	// +optional
-	// OnCommit configures webhook-triggered rebuilds.
-	OnCommit *ImageBuildOnCommit `json:"onCommit,omitempty"`
+	// OnPush configures webhook-triggered rebuilds.
+	OnPush *ImageBuildOnPush `json:"onPush,omitempty"`
 
 	// +optional
 	// Retention configures completed-build retention.
@@ -112,7 +114,7 @@ type ImageBuildGitSource struct {
 
 // ImageBuildRebuild configures the rebuild behavior of an ImageBuild.
 type ImageBuildRebuild struct {
-	// +kubebuilder:validation:Enum=OnCommit
+	// +kubebuilder:validation:Enum=OnPush
 	// Mode selects the rebuild strategy.
 	Mode ImageBuildRebuildMode `json:"mode"`
 }
@@ -128,8 +130,8 @@ type ImageBuildOutput struct {
 	PushSecret *corev1.LocalObjectReference `json:"pushSecret,omitempty"`
 }
 
-// ImageBuildOnCommit configures webhook-triggered rebuilds on new commits.
-type ImageBuildOnCommit struct {
+// ImageBuildOnPush configures webhook-triggered rebuilds on Git pushes.
+type ImageBuildOnPush struct {
 	// WebhookSecretRef references the Secret used to verify webhook requests.
 	WebhookSecretRef corev1.SecretKeySelector `json:"webhookSecretRef"`
 }
@@ -165,12 +167,24 @@ type ImageBuildStatus struct {
 	BuildRunCounter int64 `json:"buildRunCounter,omitempty"`
 
 	// +optional
-	// OnCommit stores on-commit trigger state.
-	OnCommit *ImageBuildOnCommitStatus `json:"onCommit,omitempty"`
+	// OnPush stores push-trigger state.
+	OnPush *ImageBuildOnPushStatus `json:"onPush,omitempty"`
+
+	// PendingRebuildRequests stores rebuild requests waiting for an active build to finish.
+	// +optional
+	PendingRebuildRequests []ImageBuildRebuildRequest `json:"pendingRebuildRequests,omitempty"`
 }
 
-// ImageBuildOnCommitEvent records the details of a received webhook event.
-type ImageBuildOnCommitEvent struct {
+// ImageBuildRebuildRequest captures the inputs for one on-demand build.
+type ImageBuildRebuildRequest struct {
+	Value     string           `json:"value"`
+	Source    ImageBuildSource `json:"source"`
+	BuildFile ImageBuildFile   `json:"buildFile"`
+	Output    ImageBuildOutput `json:"output"`
+}
+
+// ImageBuildOnPushEvent records the details of a received webhook event.
+type ImageBuildOnPushEvent struct {
 	// Ref is the git ref from the webhook payload.
 	// +optional
 	Ref string `json:"ref,omitempty"`
@@ -184,38 +198,54 @@ type ImageBuildOnCommitEvent struct {
 	ReceivedAt metav1.Time `json:"receivedAt,omitempty"`
 }
 
-// ImageBuildOnCommitLastTriggered records the last BuildRun triggered by a webhook event.
-type ImageBuildOnCommitLastTriggered struct {
-	// Name is the name of the last BuildRun created from an on-commit trigger.
+// ImageBuildOnPushLastTriggered records the last BuildRun triggered by a webhook event.
+type ImageBuildOnPushLastTriggered struct {
+	// Name is the name of the last BuildRun created from a push trigger.
 	// +optional
 	Name string `json:"name,omitempty"`
+
+	// Ref is the branch or tag ref that triggered the last BuildRun.
+	// +optional
+	Ref string `json:"ref,omitempty"`
 
 	// CommitSHA is the commit SHA that triggered the last BuildRun.
 	// +optional
 	CommitSHA string `json:"commitSHA,omitempty"`
 
-	// TriggeredAt is when the last BuildRun was created from an on-commit trigger.
+	// TriggeredAt is when the last BuildRun was created from a push trigger.
 	// +optional
 	TriggeredAt metav1.Time `json:"triggeredAt,omitempty"`
 }
 
-// ImageBuildOnCommitStatus holds the on-commit trigger state for an ImageBuild.
-type ImageBuildOnCommitStatus struct {
+// ImageBuildOnPushStatus holds the push-trigger state for an ImageBuild.
+type ImageBuildOnPushStatus struct {
 	// LastReceived is the last received webhook event.
 	// +optional
-	LastReceived *ImageBuildOnCommitEvent `json:"lastReceived,omitempty"`
+	LastReceived *ImageBuildOnPushEvent `json:"lastReceived,omitempty"`
 
-	// Pending is the latest pending on-commit trigger.
+	// Pending is the FIFO queue of push triggers waiting to build.
+	// +kubebuilder:validation:MaxItems=100
 	// +optional
-	Pending *ImageBuildOnCommitEvent `json:"pending,omitempty"`
+	Pending []ImageBuildOnPushEvent `json:"pending,omitempty"`
 
-	// LastTriggeredBuildRun references the last BuildRun created from an on-commit trigger.
+	// Completed contains the most recent completed push event keys for deduplication.
+	// +kubebuilder:validation:MaxItems=100
 	// +optional
-	LastTriggeredBuildRun *ImageBuildOnCommitLastTriggered `json:"lastTriggeredBuildRun,omitempty"`
+	Completed []ImageBuildOnPushEventKey `json:"completed,omitempty"`
 
-	// TriggerCounter is used to derive deterministic BuildRun names for on-commit triggers.
+	// LastTriggeredBuildRun references the last BuildRun created from a push trigger.
+	// +optional
+	LastTriggeredBuildRun *ImageBuildOnPushLastTriggered `json:"lastTriggeredBuildRun,omitempty"`
+
+	// TriggerCounter is used to derive deterministic BuildRun names for push triggers.
 	// +optional
 	TriggerCounter int64 `json:"triggerCounter,omitempty"`
+}
+
+// ImageBuildOnPushEventKey identifies a completed push event for deduplication.
+type ImageBuildOnPushEventKey struct {
+	Ref       string `json:"ref"`
+	CommitSHA string `json:"commitSHA"`
 }
 
 // ImageBuild is the Schema for the ImageBuilds API.

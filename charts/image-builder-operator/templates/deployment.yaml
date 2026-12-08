@@ -26,8 +26,8 @@ spec:
         command:
         - /manager
         env:
-        - name: ENABLE_ONCOMMIT_WEBHOOK
-          value: {{ ternary "true" "false" .Values.onCommit.enabled | quote }}
+        - name: ENABLE_ONPUSH_WEBHOOK
+          value: {{ ternary "true" "false" .Values.onPush.enabled | quote }}
         image: {{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}
         imagePullPolicy: {{ .Values.controllerManager.image.imagePullPolicy }}
         livenessProbe:

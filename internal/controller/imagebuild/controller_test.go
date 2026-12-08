@@ -31,6 +31,51 @@ const (
 func TestReconcile(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("spec changes rebuild to the configured output tag", func(t *testing.T) {
+		policy := newImageBuildPolicy()
+		strategy := newClusterBuildStrategy(absentStrategyName)
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		r, c := newReconciler(t, ib, policy, strategy)
+
+		requireReconcile(t, ctx, r, ib)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		latest.Generation = 2
+		latest.Spec.Source.Git.Revision = revisionV2
+		require.NoError(t, c.Update(ctx, latest))
+		requireReconcile(t, ctx, r, latest)
+
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Len(t, buildRuns.Items, 2)
+		build := &shipwright.Build{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: buildNameFor(ib), Namespace: ib.Namespace}, build))
+		require.Equal(t, ib.Spec.Output.Image, build.Spec.Output.Image)
+	})
+
+	t.Run("release trigger builds its commit and output tag", func(t *testing.T) {
+		policy := newImageBuildPolicy()
+		strategy := newClusterBuildStrategy(absentStrategyName)
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: []buildv1alpha1.ImageBuildOnPushEvent{{Ref: tagRef, CommitSHA: commitSHA}},
+		}
+		r, c := newReconciler(t, ib, policy, strategy)
+
+		requireReconcile(t, ctx, r, ib)
+
+		build := &shipwright.Build{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: buildNameFor(ib), Namespace: ib.Namespace}, build))
+		require.Equal(t, commitSHA, *build.Spec.Source.Git.Revision)
+		require.Equal(t, "registry.example.com/team/app:v1.2.3", build.Spec.Output.Image)
+
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Len(t, buildRuns.Items, 1)
+		require.Equal(t, "registry.example.com/team/app:v1.2.3", buildRuns.Items[0].Spec.Output.Image)
+	})
+
 	t.Run("dependency validation", func(t *testing.T) {
 		t.Run("reports not ready when policy missing", func(t *testing.T) {
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
@@ -192,20 +237,20 @@ func TestReconcile(t *testing.T) {
 			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonBuildRunConflict)
 		})
 
-		t.Run("reports not ready when on-commit rebuild fails", func(t *testing.T) {
+		t.Run("reports not ready when push-trigger rebuild fails", func(t *testing.T) {
 			policy := newImageBuildPolicy()
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
-			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit}
-			ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+			ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 				WebhookSecretRef: corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 					Key:                  webhookSecretKey,
 				},
 			}
-			ib.Status.OnCommit = &buildv1alpha1.ImageBuildOnCommitStatus{
-				Pending: &buildv1alpha1.ImageBuildOnCommitEvent{CommitSHA: "abc123"},
+			ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+				Pending: []buildv1alpha1.ImageBuildOnPushEvent{{CommitSHA: "abc123"}},
 			}
 
 			webhookSecret := &corev1.Secret{
@@ -221,7 +266,7 @@ func TestReconcile(t *testing.T) {
 			conflictingImageBuild := newConflictingImageBuild(ib.Namespace)
 			conflictingBuildRun := &shipwright.BuildRun{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      fmt.Sprintf("%s-buildrun-oncommit-%d", ib.Name, 1),
+					Name:      fmt.Sprintf("%s-buildrun-onpush-%d", ib.Name, 1),
 					Namespace: ib.Namespace,
 				},
 			}
@@ -266,6 +311,47 @@ func TestReconcile(t *testing.T) {
 
 			latest := requireImageBuild(t, ctx, c, ib)
 			require.Equal(t, ib.Spec.Output.Image+"@sha256:abc123", latest.Status.LatestImage)
+		})
+
+		t.Run("records trigger-selected BuildRun output after successful build", func(t *testing.T) {
+			policy := newImageBuildPolicy()
+			strategy := newClusterBuildStrategy(absentStrategyName)
+			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+			ib.Status.LastBuildRunRef = "successful-br"
+			successfulBuildRun := &shipwright.BuildRun{
+				ObjectMeta: metav1.ObjectMeta{Name: ib.Status.LastBuildRunRef, Namespace: ib.Namespace},
+				Spec:       shipwright.BuildRunSpec{Output: &shipwright.Image{Image: outputImageV123}},
+			}
+			successfulBuildRun.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionTrue})
+			successfulBuildRun.Status.BuildSpec = &shipwright.BuildSpec{Output: shipwright.Image{Image: ib.Spec.Output.Image}}
+			require.NoError(t, controllerutil.SetControllerReference(ib, successfulBuildRun, newScheme(t)))
+			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
+
+			r, c := newReconciler(t, ib, policy, strategy, successfulBuildRun)
+			requireReconcile(t, ctx, r, ib)
+
+			latest := requireImageBuild(t, ctx, c, ib)
+			require.Equal(t, outputImageV123, latest.Status.LatestImage)
+		})
+
+		t.Run("preserves last published image when trigger-selected build fails", func(t *testing.T) {
+			policy := newImageBuildPolicy()
+			strategy := newClusterBuildStrategy(absentStrategyName)
+			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+			ib.Status.LastBuildRunRef = "failed-br"
+			ib.Status.LatestImage = "registry.example.com/team/app:v1.2.2"
+			failedBuildRun := &shipwright.BuildRun{
+				ObjectMeta: metav1.ObjectMeta{Name: ib.Status.LastBuildRunRef, Namespace: ib.Namespace},
+				Spec:       shipwright.BuildRunSpec{Output: &shipwright.Image{Image: outputImageV123}},
+			}
+			failedBuildRun.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionFalse})
+			require.NoError(t, controllerutil.SetControllerReference(ib, failedBuildRun, newScheme(t)))
+
+			r, c := newReconciler(t, ib, policy, strategy, failedBuildRun)
+			requireReconcile(t, ctx, r, ib)
+
+			latest := requireImageBuild(t, ctx, c, ib)
+			require.Equal(t, "registry.example.com/team/app:v1.2.2", latest.Status.LatestImage)
 		})
 
 		t.Run("requeues while build is running", func(t *testing.T) {
@@ -319,18 +405,18 @@ func TestReconcile(t *testing.T) {
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
-			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit}
-			ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+			ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 				WebhookSecretRef: corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 					Key:                  webhookSecretKey,
 				},
 			}
-			ib.Status.OnCommit = &buildv1alpha1.ImageBuildOnCommitStatus{
-				Pending: &buildv1alpha1.ImageBuildOnCommitEvent{
+			ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+				Pending: []buildv1alpha1.ImageBuildOnPushEvent{{
 					CommitSHA:  commitSHA,
 					ReceivedAt: metav1.NewTime(time.Now()),
-				},
+				}},
 			}
 
 			webhookSecret := &corev1.Secret{
@@ -347,7 +433,7 @@ func TestReconcile(t *testing.T) {
 
 			res := requireReconcile(t, ctx, r, ib)
 			require.NotZero(t, res.RequeueAfter)
-			require.LessOrEqual(t, res.RequeueAfter, onCommitDebounce)
+			require.LessOrEqual(t, res.RequeueAfter, onPushDebounce)
 		})
 	})
 
@@ -489,9 +575,9 @@ func newWebhookImageBuild(t *testing.T) *buildv1alpha1.ImageBuild {
 
 	ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 	ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{
-		Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit,
+		Mode: buildv1alpha1.ImageBuildRebuildModeOnPush,
 	}
-	ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+	ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 		WebhookSecretRef: corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 			Key:                  webhookSecretKey,

@@ -83,17 +83,32 @@ func TestEnsureBuildRun(t *testing.T) {
 func TestComputeLatestImage(t *testing.T) {
 	ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 
-	t.Run("appends digest when build output has a digest", func(t *testing.T) {
-		br := &shipwright.BuildRun{}
+	t.Run("reports digest when output reference is untagged", func(t *testing.T) {
+		br := &shipwright.BuildRun{Spec: shipwright.BuildRunSpec{Output: &shipwright.Image{Image: outputImageRepo}}}
 		br.Status.Output = &shipwright.Output{Digest: "sha256:abc"}
-		require.Equal(t, ib.Spec.Output.Image+"@sha256:abc", computeLatestImage(ib, br))
+		require.Equal(t, outputImageRepo+"@sha256:abc", computeLatestImage(ib, br))
+	})
+
+	t.Run("records the published tag and digest when available", func(t *testing.T) {
+		ibCopy := ib.DeepCopy()
+		ibCopy.Spec.Output.Image = outputImageRepo + ":v1"
+		br := &shipwright.BuildRun{Status: shipwright.BuildRunStatus{Output: &shipwright.Output{Digest: "sha256:abc"}}}
+		require.Equal(t, ibCopy.Spec.Output.Image+"@sha256:abc", computeLatestImage(ibCopy, br))
 	})
 
 	t.Run("keeps tagged image when no digest is present", func(t *testing.T) {
 		ibCopy := ib.DeepCopy()
-		ibCopy.Spec.Output.Image = "registry.example.com/team/app:v1"
+		ibCopy.Spec.Output.Image = outputImageRepo + ":v1"
 		br := &shipwright.BuildRun{}
-		require.Equal(t, "registry.example.com/team/app:v1", computeLatestImage(ibCopy, br))
+		require.Equal(t, outputImageRepo+":v1", computeLatestImage(ibCopy, br))
+	})
+
+	t.Run("uses the BuildRun output over the captured Build image", func(t *testing.T) {
+		br := &shipwright.BuildRun{Spec: shipwright.BuildRunSpec{
+			Output: &shipwright.Image{Image: outputImageV123},
+		}}
+		br.Status.BuildSpec = &shipwright.BuildSpec{Output: shipwright.Image{Image: outputImageRepo}}
+		require.Equal(t, outputImageV123, computeLatestImage(ib, br))
 	})
 
 	t.Run("returns empty when image has no tag or digest", func(t *testing.T) {
@@ -102,6 +117,28 @@ func TestComputeLatestImage(t *testing.T) {
 		br := &shipwright.BuildRun{}
 		require.Empty(t, computeLatestImage(ibCopy, br))
 	})
+}
+
+func TestValidateOutputImage(t *testing.T) {
+	for _, tc := range []struct {
+		image   string
+		wantErr bool
+	}{
+		{image: "registry.example.com:5000/team/app:dev"},
+		{image: "registry.example.com/team/app:v1.2.3"},
+		{image: "registry.example.com/team/app", wantErr: true},
+		{image: "registry.example.com/team/app@sha256:abcd", wantErr: true},
+		{image: "registry.example.com/team/app:bad/tag", wantErr: true},
+	} {
+		t.Run(tc.image, func(t *testing.T) {
+			err := validateOutputImage(tc.image)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestIsTagOrDigestPresent(t *testing.T) {
@@ -176,14 +213,14 @@ func TestIsSpecDrifted(t *testing.T) {
 		})
 	}
 
-	t.Run("not required when only onCommit field is added", func(t *testing.T) {
+	t.Run("not required when only onPush field is added", func(t *testing.T) {
 		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 		ib.Status.LastBuildRunRef = buildRunName
 		r, _ := newReconciler(t, ib)
 
 		require.NoError(t, r.recordBuildSpec(ib))
 
-		ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+		ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 			WebhookSecretRef: corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{Name: "webhook-secret"},
 				Key:                  "token",
@@ -200,7 +237,7 @@ func TestIsSpecDrifted(t *testing.T) {
 
 		require.NoError(t, r.recordBuildSpec(ib))
 
-		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit}
+		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
 
 		require.False(t, r.isSpecDrifted(ctx, ib))
 	})

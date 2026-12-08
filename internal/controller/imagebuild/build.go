@@ -93,6 +93,14 @@ func (r *Reconciler) newBuild(
 	if ib.Spec.Source.Git.Revision != "" {
 		build.Spec.Source.Git.Revision = ptr.To(ib.Spec.Source.Git.Revision)
 	}
+	if ib.Spec.Rebuild != nil && ib.Spec.Rebuild.Mode == buildv1alpha1.ImageBuildRebuildModeOnPush &&
+		ib.Status.OnPush != nil && len(ib.Status.OnPush.Pending) > 0 {
+		event := ib.Status.OnPush.Pending[0]
+		build.Spec.Source.Git.Revision = ptr.To(event.CommitSHA)
+		if outputImage, err := outputImageForPush(ib.Spec.Output.Image, event); err == nil {
+			build.Spec.Output.Image = outputImage
+		}
+	}
 	if ib.Spec.Source.ContextDir != "" {
 		build.Spec.Source.ContextDir = ptr.To(ib.Spec.Source.ContextDir)
 	}
@@ -106,6 +114,13 @@ func (r *Reconciler) newBuild(
 	build.Spec.Retention = newBuildRetention(resolveRetention(ib, policy))
 
 	return build
+}
+
+func strategyNameFor(policy *buildv1alpha1.ImageBuildPolicy, mode buildv1alpha1.ImageBuildFileMode) string {
+	if mode == buildv1alpha1.ImageBuildFileModePresent {
+		return policy.Spec.ClusterBuildStrategy.BuildFile.Present
+	}
+	return policy.Spec.ClusterBuildStrategy.BuildFile.Absent
 }
 
 func buildNameFor(ib *buildv1alpha1.ImageBuild) string {
