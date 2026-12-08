@@ -3,6 +3,8 @@ kind: ImageBuild
 metadata:
   name: imagebuild-sample
   namespace: default
+  annotations:
+    build.dana.io/rebuild-request: request-1
 spec:
   buildFile:
     mode: Present
@@ -15,18 +17,10 @@ spec:
       cloneSecret:
         name: git-credentials
 
-  rebuild:
-    mode: OnCommit
-
   output:
-    image: docker.io/myorg/my-app:latest
+    image: docker.io/myorg/my-app
     pushSecret:
       name: registry-credentials
 
   retention:
     succeededLimit: 10
-
-  onCommit:
-    webhookSecretRef:
-      name: webhook-secret
-      key: token

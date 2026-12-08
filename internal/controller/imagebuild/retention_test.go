@@ -1,13 +1,18 @@
 package imagebuild
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	buildv1alpha1 "github.com/dana-team/image-builder-operator/api/v1alpha1"
+	shipwright "github.com/shipwright-io/build/pkg/apis/build/v1beta1"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestHasRetentionParams(t *testing.T) {
@@ -98,4 +103,97 @@ func TestNewBuildRetention(t *testing.T) {
 		require.NotNil(t, buildRetention.TTLAfterSucceeded)
 		require.Equal(t, *d, *buildRetention.TTLAfterSucceeded)
 	})
+}
+
+func TestReconcileBuildRunRetention(t *testing.T) {
+	ctx := context.Background()
+	ib := newImageBuild("ib", "ns")
+	baseBuild := &shipwright.Build{
+		ObjectMeta: metav1.ObjectMeta{Name: buildNameFor(ib), Namespace: ib.Namespace},
+		Spec: shipwright.BuildSpec{Retention: &shipwright.BuildRetention{
+			FailedLimit: ptr.To(uint(1)), SucceededLimit: ptr.To(uint(1)),
+		}},
+	}
+	now := time.Now()
+	buildRuns := []*shipwright.BuildRun{
+		newRetainedBuildRun(ib, "default", buildNameFor(ib), now.Add(-4*time.Hour), corev1.ConditionTrue),
+		newRetainedBuildRun(ib, "success-old", "push-build-old", now.Add(-2*time.Hour), corev1.ConditionTrue),
+		newRetainedBuildRun(ib, "success-new", "push-build-new", now.Add(-time.Hour), corev1.ConditionTrue),
+		newRetainedBuildRun(ib, "failed", "request-build", now.Add(-3*time.Hour), corev1.ConditionFalse),
+	}
+	objects := make([]client.Object, 0, 2+2*len(buildRuns))
+	objects = append(objects, ib, baseBuild)
+	for _, buildRun := range buildRuns {
+		objects = append(objects, buildRun)
+		if buildRun.Spec.BuildName() != baseBuild.Name {
+			objects = append(objects, &shipwright.Build{ObjectMeta: metav1.ObjectMeta{
+				Name: buildRun.Spec.BuildName(), Namespace: ib.Namespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: buildv1alpha1.GroupVersion.String(),
+					Kind:       "ImageBuild",
+					Name:       ib.Name,
+					UID:        ib.UID,
+					Controller: ptr.To(true),
+				}},
+			}})
+		}
+	}
+	r, c := newReconciler(t, objects...)
+
+	require.NoError(t, r.reconcileBuildRunRetention(ctx, ib))
+
+	remaining := &shipwright.BuildRunList{}
+	require.NoError(t, c.List(ctx, remaining, client.InNamespace(ib.Namespace)))
+	require.Len(t, remaining.Items, 2)
+	require.ElementsMatch(t, []string{"success-new", "failed"}, []string{remaining.Items[0].Name, remaining.Items[1].Name})
+	for _, buildRun := range buildRuns {
+		if buildRun.Spec.BuildName() == baseBuild.Name {
+			continue
+		}
+		build := &shipwright.Build{}
+		err := c.Get(ctx, client.ObjectKey{Namespace: ib.Namespace, Name: buildRun.Spec.BuildName()}, build)
+		require.True(t, apierrors.IsNotFound(err))
+	}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(baseBuild), &shipwright.Build{}))
+}
+
+func TestPruneBuildRunsKeepsLastBuildRunRef(t *testing.T) {
+	ctx := context.Background()
+	ib := newImageBuild("ib", "ns")
+	ib.Status.LastBuildRunRef = "latest"
+	latest := newRetainedBuildRun(ib, "latest", buildNameFor(ib), time.Now(), corev1.ConditionTrue)
+	older := newRetainedBuildRun(ib, "older", buildNameFor(ib), time.Now().Add(-time.Hour), corev1.ConditionTrue)
+	r, c := newReconciler(t, ib, latest, older)
+
+	require.NoError(t, r.pruneBuildRuns(ctx, ib, []*shipwright.BuildRun{older, latest}, ptr.To(uint(0))))
+
+	remaining := &shipwright.BuildRun{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(latest), remaining))
+	require.Equal(t, ib.Status.LastBuildRunRef, remaining.Name)
+	require.Error(t, c.Get(ctx, client.ObjectKeyFromObject(older), &shipwright.BuildRun{}))
+}
+
+func newRetainedBuildRun(
+	ib *buildv1alpha1.ImageBuild,
+	name, buildName string,
+	completed time.Time,
+	status corev1.ConditionStatus,
+) *shipwright.BuildRun {
+	br := &shipwright.BuildRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ib.Namespace,
+			Labels: map[string]string{buildv1alpha1.LabelKeyParentImageBuild: ib.Name},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: buildv1alpha1.GroupVersion.String(),
+				Kind:       "ImageBuild",
+				Name:       ib.Name,
+				UID:        ib.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec:   shipwright.BuildRunSpec{Build: shipwright.ReferencedBuild{Name: ptr.To(buildName)}},
+		Status: shipwright.BuildRunStatus{CompletionTime: ptr.To(metav1.NewTime(completed))},
+	}
+	br.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: status})
+	return br
 }

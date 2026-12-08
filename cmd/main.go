@@ -45,7 +45,7 @@ import (
 	// +kubebuilder:scaffold:imports
 )
 
-const envEnableOnCommitWebhook = "ENABLE_ONCOMMIT_WEBHOOK"
+const envEnableOnPushWebhook = "ENABLE_ONPUSH_WEBHOOK"
 
 var (
 	scheme   = runtime.NewScheme()
@@ -173,6 +173,7 @@ func main() {
 
 	if err := (&imagebuildcontroller.Reconciler{
 		Client:        mgr.GetClient(),
+		APIReader:     mgr.GetAPIReader(),
 		Scheme:        mgr.GetScheme(),
 		EventRecorder: mgr.GetEventRecorder("imagebuild-controller"),
 	}).SetupWithManager(mgr); err != nil {
@@ -180,7 +181,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if os.Getenv(envEnableOnCommitWebhook) == "true" {
+	if os.Getenv(envEnableOnPushWebhook) == "true" {
 		hookServer := mgr.GetWebhookServer()
 		hookServer.Register(gitwebhook.WebhookPath, &gitwebhook.Handler{
 			Client:        mgr.GetClient(),
@@ -188,7 +189,7 @@ func main() {
 		})
 		setupLog.Info("git webhook handler registered", "path", gitwebhook.WebhookPath)
 	} else {
-		setupLog.Info(fmt.Sprintf("git webhook handler disabled (set %s=true to enable)", envEnableOnCommitWebhook))
+		setupLog.Info(fmt.Sprintf("git webhook handler disabled (set %s=true to enable)", envEnableOnPushWebhook))
 	}
 
 	// +kubebuilder:scaffold:builder

@@ -50,7 +50,7 @@ func newImageBuild(namespace, revision string) *buildv1alpha1.ImageBuild {
 				},
 			},
 			Output: buildv1alpha1.ImageBuildOutput{
-				Image: "registry.example.com/team/imagebuild-e2e:v1",
+				Image: "registry.example.com/team/imagebuild-e2e",
 			},
 			Retention: &buildv1alpha1.Retention{
 				SucceededLimit: ptr.To(int32(10)),
@@ -87,6 +87,9 @@ var _ = Describe("ImageBuild Shipwright integration", func() {
 
 		By("Creating an ImageBuild")
 		ib := newImageBuild(namespace, "rev-1")
+		ib.Annotations = map[string]string{
+			buildv1alpha1.AnnotationKeyRebuildRequest: "e2e-initial",
+		}
 		Expect(c.Create(ctx, ib)).To(Succeed())
 		Expect(ib.Name).NotTo(BeEmpty())
 		imageBuildName = ib.Name
@@ -110,27 +113,31 @@ var _ = Describe("ImageBuild Shipwright integration", func() {
 		_ = waitForBuild(ctx, c, namespace, imageBuildName, buildName)
 
 		By("Waiting for the Shipwright BuildRun")
-		_ = waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName, buildName)
+		buildRun := waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName)
+		_ = waitForBuild(ctx, c, namespace, imageBuildName, *buildRun.Spec.Build.Name)
 	})
 
-	It("creates a new BuildRun on ImageBuild update", func() {
+	It("creates a new BuildRun on rebuild request", func() {
 		By("Reading the Build ref (stable across the update)")
 		buildName := waitForBuildRef(ctx, c, namespace, imageBuildName)
+		_ = waitForBuild(ctx, c, namespace, imageBuildName, buildName)
 
 		By("Waiting for the initial BuildRun")
 		initialBuildRunName := waitForLastBuildRunRef(ctx, c, namespace, imageBuildName)
 
 		By("Verifying the initial BuildRun exists before updating")
-		_ = waitForBuildRun(ctx, c, namespace, imageBuildName, initialBuildRunName, buildName)
+		initialBuildRun := waitForBuildRun(ctx, c, namespace, imageBuildName, initialBuildRunName)
+		_ = waitForBuild(ctx, c, namespace, imageBuildName, *initialBuildRun.Spec.Build.Name)
 
-		By("Updating ImageBuild to trigger a new BuildRun")
-		updateImageBuild(ctx, c, namespace, imageBuildName, "rev-2")
+		By("Requesting a rebuild with the updated source revision")
+		updateImageBuild(ctx, c, namespace, imageBuildName, "rev-2", "e2e-rev-2")
 
 		By("Waiting for ImageBuild to point to a new BuildRun")
 		newBuildRunName := waitForBuildRunChange(ctx, c, namespace, imageBuildName, initialBuildRunName)
 
 		By("Waiting for the new Shipwright BuildRun")
-		waitForBuildRun(ctx, c, namespace, imageBuildName, newBuildRunName, buildName)
+		newBuildRun := waitForBuildRun(ctx, c, namespace, imageBuildName, newBuildRunName)
+		_ = waitForBuild(ctx, c, namespace, imageBuildName, *newBuildRun.Spec.Build.Name)
 	})
 
 	It("deletes owned Shipwright resources when ImageBuild is deleted", func() {
@@ -138,12 +145,14 @@ var _ = Describe("ImageBuild Shipwright integration", func() {
 		buildName := waitForBuildRef(ctx, c, namespace, imageBuildName)
 		buildRunName1 := waitForLastBuildRunRef(ctx, c, namespace, imageBuildName)
 		build := waitForBuild(ctx, c, namespace, imageBuildName, buildName)
-		buildRun1 := waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName1, buildName)
+		buildRun1 := waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName1)
+		requestBuild1 := waitForBuild(ctx, c, namespace, imageBuildName, *buildRun1.Spec.Build.Name)
 
-		By("Updating ImageBuild to create a second BuildRun")
-		updateImageBuild(ctx, c, namespace, imageBuildName, "rev-2")
+		By("Requesting a rebuild with the updated source revision")
+		updateImageBuild(ctx, c, namespace, imageBuildName, "rev-2", "e2e-rev-2")
 		buildRunName2 := waitForBuildRunChange(ctx, c, namespace, imageBuildName, buildRunName1)
-		buildRun2 := waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName2, buildName)
+		buildRun2 := waitForBuildRun(ctx, c, namespace, imageBuildName, buildRunName2)
+		requestBuild2 := waitForBuild(ctx, c, namespace, imageBuildName, *buildRun2.Spec.Build.Name)
 
 		By("Deleting the ImageBuild")
 		imageBuild := &buildv1alpha1.ImageBuild{}
@@ -151,7 +160,7 @@ var _ = Describe("ImageBuild Shipwright integration", func() {
 		Expect(c.Delete(ctx, imageBuild)).To(Succeed())
 
 		By("Verifying GC deletes the owned Shipwright resources")
-		for _, obj := range []client.Object{build, buildRun1, buildRun2} {
+		for _, obj := range []client.Object{build, requestBuild1, requestBuild2, buildRun1, buildRun2} {
 			Eventually(func() bool {
 				err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 				return apierrors.IsNotFound(err)
@@ -202,7 +211,7 @@ func waitForBuild(
 }
 
 func waitForBuildRun(
-	ctx context.Context, c client.Client, namespace, imageBuildName, buildRunName, buildName string,
+	ctx context.Context, c client.Client, namespace, imageBuildName, buildRunName string,
 ) *shipwright.BuildRun {
 	var buildRun *shipwright.BuildRun
 	Eventually(func(g Gomega) {
@@ -213,13 +222,13 @@ func waitForBuildRun(
 		g.Expect(c.Get(ctx, types.NamespacedName{Name: buildRunName, Namespace: namespace}, br)).To(Succeed())
 		g.Expect(metav1.IsControlledBy(br, imageBuild)).To(BeTrue())
 		g.Expect(br.Spec.Build.Name).NotTo(BeNil())
-		g.Expect(*br.Spec.Build.Name).To(Equal(buildName))
+		g.Expect(*br.Spec.Build.Name).NotTo(BeEmpty())
 		buildRun = br
 	}, timeout, interval).Should(Succeed())
 	return buildRun
 }
 
-func updateImageBuild(ctx context.Context, c client.Client, namespace, imageBuildName, revision string) {
+func updateImageBuild(ctx context.Context, c client.Client, namespace, imageBuildName, revision, outputTag string) {
 	backoff := retry.DefaultRetry
 	backoff.Steps = 10
 	err := retry.RetryOnConflict(backoff, func() error {
@@ -228,6 +237,10 @@ func updateImageBuild(ctx context.Context, c client.Client, namespace, imageBuil
 			return fmt.Errorf("failed to get ImageBuild %s/%s: %w", namespace, imageBuildName, err)
 		}
 		imageBuild.Spec.Source.Git.Revision = revision
+		if imageBuild.Annotations == nil {
+			imageBuild.Annotations = make(map[string]string)
+		}
+		imageBuild.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest] = outputTag
 		return c.Update(ctx, imageBuild)
 	})
 	Expect(err).NotTo(HaveOccurred())
@@ -240,6 +253,7 @@ func waitForBuildRunChange(
 	Eventually(func(g Gomega) {
 		imageBuild := &buildv1alpha1.ImageBuild{}
 		g.Expect(c.Get(ctx, types.NamespacedName{Name: imageBuildName, Namespace: namespace}, imageBuild)).To(Succeed())
+		g.Expect(imageBuild.Status.LastBuildRunRef).NotTo(BeEmpty())
 		g.Expect(imageBuild.Status.LastBuildRunRef).NotTo(Equal(previousBuildRunName))
 		newBuildRunName = imageBuild.Status.LastBuildRunRef
 	}, timeout, interval).Should(Succeed())

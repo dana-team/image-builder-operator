@@ -1,4 +1,4 @@
-// Package git implements the Git webhook handler for on-commit rebuilds.
+// Package git implements the Git webhook handler for push-triggered rebuilds.
 package git
 
 import (
@@ -27,12 +27,12 @@ const WebhookPath = "/webhooks/git"
 var (
 	errMethodNotAllowed        = errors.New("method not allowed")
 	errUnsupportedWebhook      = errors.New("unsupported webhook event: only GitHub and GitLab push events are supported")
-	errMissingOnCommit         = errors.New("missing spec.onCommit")
+	errMissingOnPush           = errors.New("missing spec.onPush")
 	errMissingWebhookSecretKey = errors.New("missing key in webhook secret")
-	errMissingPushEventFields  = errors.New("missing required fields: ref or non-empty clone URLs")
+	errMissingPushEventFields  = errors.New("missing required fields: ref, commit SHA, or non-empty clone URLs")
 )
 
-// Handler handles incoming Git webhook requests and triggers on-commit rebuilds for matching ImageBuilds.
+// Handler handles incoming Git webhook requests and triggers push-triggered rebuilds for matching ImageBuilds.
 type Handler struct {
 	Client        client.Client
 	EventRecorder events.EventRecorder
@@ -60,7 +60,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var list buildv1alpha1.ImageBuildList
-	if err := h.Client.List(ctx, &list, client.MatchingLabels{buildv1alpha1.LabelKeyOnCommitEnabled: "true"}); err != nil {
+	if err := h.Client.List(ctx, &list, client.MatchingLabels{buildv1alpha1.LabelKeyOnPushEnabled: "true"}); err != nil {
 		logger.Error(err, "failed to list imagebuilds")
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -74,7 +74,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	matches := make([]buildv1alpha1.ImageBuild, 0, len(list.Items))
 	for _, ib := range list.Items {
 		if ib.Spec.Rebuild == nil ||
-			ib.Spec.Rebuild.Mode != buildv1alpha1.ImageBuildRebuildModeOnCommit ||
+			ib.Spec.Rebuild.Mode != buildv1alpha1.ImageBuildRebuildModeOnPush ||
 			ib.Spec.Source.Type != buildv1alpha1.ImageBuildSourceTypeGit ||
 			ib.Spec.Source.Git.URL == "" ||
 			ib.Spec.Source.Git.Revision == "" ||
@@ -117,7 +117,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		authenticatedCount++
-		if err := h.patchOnCommitStatus(ctx, &ib, event, now); err != nil {
+		if err := h.patchOnPushStatus(ctx, &ib, event, now); err != nil {
 			logger.Error(err, "failed to update imagebuild status", "name", ib.Name, "namespace", ib.Namespace)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -155,7 +155,7 @@ func (h *Handler) detectProvider(r *http.Request) ([]byte, webhookProvider, erro
 	return nil, nil, errUnsupportedWebhook
 }
 
-func (h *Handler) patchOnCommitStatus(
+func (h *Handler) patchOnPushStatus(
 	ctx context.Context, ib *buildv1alpha1.ImageBuild,
 	event *pushEvent, now metav1.Time,
 ) error {
@@ -165,29 +165,29 @@ func (h *Handler) patchOnCommitStatus(
 			return fmt.Errorf("failed to get ImageBuild %s/%s: %w", ib.Namespace, ib.Name, err)
 		}
 		orig := latest.DeepCopy()
-		if latest.Status.OnCommit == nil {
-			latest.Status.OnCommit = &buildv1alpha1.ImageBuildOnCommitStatus{}
+		if latest.Status.OnPush == nil {
+			latest.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{}
 		}
-		onCommitEvent := &buildv1alpha1.ImageBuildOnCommitEvent{
+		pushEvent := buildv1alpha1.ImageBuildOnPushEvent{
 			Ref:        event.ref,
 			CommitSHA:  event.commitSHA,
 			ReceivedAt: now,
 		}
-		latest.Status.OnCommit.LastReceived = onCommitEvent
-		latest.Status.OnCommit.Pending = onCommitEvent
+		latest.Status.OnPush.LastReceived = &pushEvent
+		latest.Status.OnPush.Pending = &pushEvent
 		return h.Client.Status().Patch(ctx, latest, client.MergeFrom(orig))
 	}); err != nil {
-		return fmt.Errorf("failed to patch on-commit status for %s/%s: %w", ib.Namespace, ib.Name, err)
+		return fmt.Errorf("failed to patch on-push status for %s/%s: %w", ib.Namespace, ib.Name, err)
 	}
 
 	return nil
 }
 
 func getWebhookSecret(ctx context.Context, c client.Client, ib *buildv1alpha1.ImageBuild) ([]byte, error) {
-	if ib.Spec.OnCommit == nil {
-		return nil, errMissingOnCommit
+	if ib.Spec.OnPush == nil {
+		return nil, errMissingOnPush
 	}
-	ref := ib.Spec.OnCommit.WebhookSecretRef
+	ref := ib.Spec.OnPush.WebhookSecretRef
 	sec := &corev1.Secret{}
 	key := types.NamespacedName{
 		Name:      ref.Name,
@@ -226,7 +226,7 @@ func normalizeRepoURL(s string) string {
 }
 
 func newPushEvent(cloneURLs []string, ref, commitSHA string) (*pushEvent, error) {
-	if strings.TrimSpace(ref) == "" || len(cloneURLs) == 0 {
+	if strings.TrimSpace(ref) == "" || strings.TrimSpace(commitSHA) == "" || len(cloneURLs) == 0 {
 		return nil, errMissingPushEventFields
 	}
 	return &pushEvent{cloneURLs: cloneURLs, ref: ref, commitSHA: commitSHA}, nil
