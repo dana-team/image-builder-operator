@@ -65,6 +65,7 @@ rules:
   - buildruns
   verbs:
   - create
+  - delete
   - get
   - list
   - watch

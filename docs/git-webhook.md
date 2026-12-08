@@ -1,11 +1,11 @@
-# Git webhook user guide (OnCommit)
+# Git webhook user guide (OnPush)
 
 Use this guide to configure GitHub or GitLab webhooks to trigger `ImageBuild`
 rebuilds on push events.
 
 ## Prerequisites
 
-- Operator deployed with `onCommit.enabled=true`.
+- Operator deployed with `onPush.enabled=true`.
 - Webhook endpoint reachable over HTTPS.
 - A Git repository you control (GitHub or GitLab).
 
@@ -27,7 +27,7 @@ Use the public HTTPS URL for that service when configuring your Git provider.
 
 Create a Kubernetes Secret that stores the webhook token from your Git provider.
 This Secret must be referenced by your `ImageBuild` via
-`spec.onCommit.webhookSecretRef`.
+`spec.onPush.webhookSecretRef`.
 
 ```bash
 kubectl create secret generic git-webhook-secret \
@@ -45,8 +45,8 @@ metadata:
   namespace: <imagebuild-namespace>
 spec:
   rebuild:
-    mode: OnCommit
-  onCommit:
+    mode: OnPush
+  onPush:
     webhookSecretRef:
       name: git-webhook-secret
       key: token
@@ -55,8 +55,18 @@ spec:
 
 ## Expected outcome
 
-On each push to the configured repository and branch:
+Authenticated pushes to the configured repository trigger a build when the ref
+matches the configured source branch and repository. The build uses the revision configured
+in `spec.source.git.revision`; the webhook commit SHA identifies duplicate
+deliveries and selects the output image tag. For example, a push of commit
+`abc123...` publishes to `<spec.output.image>:abc123...`. Use the
+`build.dana.io/rebuild-request` annotation to request a build under a chosen
+output tag.
 
-- The webhook is delivered to the operator.
-- The matching `ImageBuild` triggers a rebuild.
+The handler keeps the latest pending push event. The controller waits for a
+10-second debounce period and enforces a 30-second minimum interval between
+webhook-triggered builds. It ignores a push when its commit SHA matches the
+last triggered build. Provider webhook builds use the pushed commit SHA as the
+output tag. The tag-valued rebuild annotation is a mutually exclusive trigger
+mode, and accepted rebuild requests are queued while a build is active.
 

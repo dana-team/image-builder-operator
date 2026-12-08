@@ -2,14 +2,11 @@ package imagebuild
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"reflect"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	buildv1alpha1 "github.com/dana-team/image-builder-operator/api/v1alpha1"
 	distref "github.com/distribution/reference"
@@ -25,20 +22,26 @@ func (r *Reconciler) getLastBuildRun(ctx context.Context, ib *buildv1alpha1.Imag
 	br := &shipwright.BuildRun{}
 	key := client.ObjectKey{Namespace: ib.Namespace, Name: ib.Status.LastBuildRunRef}
 	if err := r.Get(ctx, key, br); err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			return nil, nil
+		if client.IgnoreNotFound(err) != nil {
+			return nil, fmt.Errorf("failed to get BuildRun %q: %w", key.Name, err)
 		}
-		return nil, fmt.Errorf("failed to get BuildRun %q: %w", key.Name, err)
+
+		// The BuildRun informer may lag behind the ImageBuild status update that
+		// records its name. Confirm cache misses against the API before treating
+		// the BuildRun as absent.
+		reader := r.APIReader
+		if reader == nil {
+			reader = r.Client
+		}
+		if err := reader.Get(ctx, key, br); err != nil {
+			if client.IgnoreNotFound(err) == nil {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("failed to confirm BuildRun %q: %w", key.Name, err)
+		}
 	}
 
 	return br, nil
-}
-
-// buildInputs captures fields that trigger a new build when changed.
-type buildInputs struct {
-	Source    buildv1alpha1.ImageBuildSource `json:"source"`
-	BuildFile buildv1alpha1.ImageBuildFile   `json:"buildFile"`
-	Output    buildv1alpha1.ImageBuildOutput `json:"output"`
 }
 
 // getOrCreateBuildRun gets or creates a BuildRun owned by the given ImageBuild.
@@ -46,107 +49,48 @@ func (r *Reconciler) getOrCreateBuildRun(
 	ctx context.Context,
 	ib *buildv1alpha1.ImageBuild,
 	desired *shipwright.BuildRun,
-) (*shipwright.BuildRun, bool, error) {
+) (*shipwright.BuildRun, error) {
 	existing := &shipwright.BuildRun{}
 	key := client.ObjectKeyFromObject(desired)
 	if err := r.Get(ctx, key, existing); err == nil {
 		if !metav1.IsControlledBy(existing, ib) {
-			return nil, false, &controllerutil.AlreadyOwnedError{Object: existing}
+			return nil, &controllerutil.AlreadyOwnedError{Object: existing}
 		}
-		return existing, false, nil
+		return existing, nil
 	} else if client.IgnoreNotFound(err) != nil {
-		return nil, false, fmt.Errorf("failed to get BuildRun %q: %w", key.Name, err)
+		return nil, fmt.Errorf("failed to get BuildRun %q: %w", key.Name, err)
 	}
 
 	if err := controllerutil.SetControllerReference(ib, desired, r.Scheme); err != nil {
-		return nil, false, fmt.Errorf("failed to set controller reference on BuildRun %q: %w", desired.Name, err)
+		return nil, fmt.Errorf("failed to set controller reference on BuildRun %q: %w", desired.Name, err)
 	}
 	if err := r.Create(ctx, desired); err != nil {
-		return nil, false, fmt.Errorf("failed to create BuildRun %q: %w", desired.Name, err)
+		return nil, fmt.Errorf("failed to create BuildRun %q: %w", desired.Name, err)
 	}
 
-	return desired, true, nil
-}
-
-func (r *Reconciler) ensureBuildRun(
-	ctx context.Context,
-	ib *buildv1alpha1.ImageBuild,
-) (*shipwright.BuildRun, error) {
-	counter := nextCounter(ib.Status.BuildRunCounter)
-	desired := newBuildRun(ib, counter)
-
-	br, created, err := r.getOrCreateBuildRun(ctx, ib, desired)
-	if err != nil {
-		return nil, err
-	}
-	if !created {
-		return br, nil
-	}
-
-	orig := ib.DeepCopy()
-	ib.Status.BuildRunCounter = counter
-	if err := r.Status().Patch(ctx, ib, client.MergeFrom(orig)); err != nil {
-		return nil, fmt.Errorf("failed to patch BuildRunCounter status: %w", err)
-	}
-
-	return br, nil
-}
-
-// isSpecDrifted reports whether the observed state has drifted from the desired
-// state, indicating a new BuildRun should be created.
-func (r *Reconciler) isSpecDrifted(ctx context.Context, ib *buildv1alpha1.ImageBuild) bool {
-	logger := log.FromContext(ctx)
-
-	if ib.Status.LastBuildRunRef == "" {
-		return true
-	}
-
-	lastSpecJSON, ok := ib.Annotations[buildv1alpha1.AnnotationKeyLastBuildSpec]
-	if !ok {
-		return true
-	}
-
-	var lastInputs buildInputs
-	if err := json.Unmarshal([]byte(lastSpecJSON), &lastInputs); err != nil {
-		logger.Error(err, "Failed to unmarshal last build spec annotation", "ImageBuild", ib.Name)
-		return true
-	}
-
-	return !reflect.DeepEqual(ib.Spec.Source, lastInputs.Source) ||
-		!reflect.DeepEqual(ib.Spec.BuildFile, lastInputs.BuildFile) ||
-		!reflect.DeepEqual(ib.Spec.Output, lastInputs.Output)
-}
-
-// recordBuildSpec snapshots the build-relevant spec fields
-// for detecting spec drift on subsequent reconciles.
-func (r *Reconciler) recordBuildSpec(ib *buildv1alpha1.ImageBuild) error {
-	if ib.Annotations == nil {
-		ib.Annotations = make(map[string]string)
-	}
-
-	inputs := buildInputs{
-		Source:    ib.Spec.Source,
-		BuildFile: ib.Spec.BuildFile,
-		Output:    ib.Spec.Output,
-	}
-
-	specJSON, err := json.Marshal(inputs)
-	if err != nil {
-		return fmt.Errorf("failed to marshal build spec annotation: %w", err)
-	}
-
-	ib.Annotations[buildv1alpha1.AnnotationKeyLastBuildSpec] = string(specJSON)
-	return nil
+	return desired, nil
 }
 
 // computeLatestImage returns the image reference for a successful BuildRun,
 // preferring digest over tag; returns empty if neither is available.
 func computeLatestImage(ib *buildv1alpha1.ImageBuild, br *shipwright.BuildRun) string {
-	if br.Status.Output != nil && br.Status.Output.Digest != "" {
-		return ib.Spec.Output.Image + "@" + br.Status.Output.Digest
+	image := ib.Spec.Output.Image
+	if br.Status.BuildSpec != nil && br.Status.BuildSpec.Output.Image != "" {
+		image = br.Status.BuildSpec.Output.Image
 	}
-	if isTagOrDigestPresent(ib.Spec.Output.Image) {
-		return ib.Spec.Output.Image
+	if br.Spec.Output != nil && br.Spec.Output.Image != "" {
+		image = br.Spec.Output.Image
+	}
+	if br.Status.Output != nil && br.Status.Output.Digest != "" {
+		if parsed, err := distref.ParseAnyReference(image); err == nil {
+			if _, digested := parsed.(distref.Digested); digested {
+				return image
+			}
+		}
+		return image + "@" + br.Status.Output.Digest
+	}
+	if isTagOrDigestPresent(image) {
+		return image
 	}
 	return ""
 }
@@ -170,6 +114,17 @@ func newBuildRun(ib *buildv1alpha1.ImageBuild, counter int64) *shipwright.BuildR
 
 func buildRunNameFor(ib *buildv1alpha1.ImageBuild, counter int64) string {
 	return fmt.Sprintf("%s-buildrun-%d", ib.Name, counter)
+}
+
+func validateOutputImage(image string) error {
+	named, err := distref.ParseNormalizedNamed(image)
+	if err != nil {
+		return fmt.Errorf("%w %q: invalid image reference: %w", errInvalidOutputImage, image, err)
+	}
+	if !distref.IsNameOnly(named) {
+		return fmt.Errorf("%w %q: image reference must not include a tag or digest", errInvalidOutputImage, image)
+	}
+	return nil
 }
 
 func nextCounter(current int64) int64 {

@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -26,10 +27,73 @@ const (
 	tokenValue          = "my-token"
 	revisionV2          = "v2.0.0"
 	deletedBuildRunName = "deleted-br"
+	commitSHA           = "abc123"
+	releaseTag          = "release-1"
+	rebuildRequestID    = "request-1"
+	publishedImage      = "registry.example.com/team/app:v1.2.2"
+	mainBranchRef       = "refs/heads/main"
 )
 
 func TestReconcile(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("spec changes do not trigger a build", func(t *testing.T) {
+		policy := newImageBuildPolicy()
+		strategy := newClusterBuildStrategy(absentStrategyName)
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		r, c := newReconciler(t, ib, policy, strategy)
+
+		requireReconcile(t, ctx, r, ib)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		latest.Generation = 2
+		latest.Spec.Source.Git.Revision = revisionV2
+		require.NoError(t, c.Update(ctx, latest))
+		requireReconcile(t, ctx, r, latest)
+
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Empty(t, buildRuns.Items)
+		build := &shipwright.Build{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: buildNameFor(ib), Namespace: ib.Namespace}, build))
+		require.Equal(t, ib.Spec.Output.Image, build.Spec.Output.Image)
+	})
+
+	t.Run("provider status queue does not trigger a build", func(t *testing.T) {
+		policy := newImageBuildPolicy()
+		strategy := newClusterBuildStrategy(absentStrategyName)
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: &buildv1alpha1.ImageBuildOnPushEvent{Ref: tagRef, CommitSHA: commitSHA},
+		}
+		r, c := newReconciler(t, ib, policy, strategy)
+
+		requireReconcile(t, ctx, r, ib)
+
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Empty(t, buildRuns.Items)
+	})
+
+	t.Run("clears stale push event before accepting annotation rebuild", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Annotations = map[string]string{buildv1alpha1.AnnotationKeyRebuildRequest: releaseTag}
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: &buildv1alpha1.ImageBuildOnPushEvent{Ref: tagRef, CommitSHA: commitSHA},
+		}
+		r, c := newReconciler(t, ib, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		require.Nil(t, latest.Status.OnPush.Pending)
+		require.Empty(t, latest.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest])
+		require.NotEmpty(t, latest.Status.LastBuildRequestID)
+		br := &shipwright.BuildRun{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ib.Namespace, Name: latest.Status.LastBuildRunRef}, br))
+		require.Equal(t, outputImageRepo+":"+releaseTag, br.Spec.Output.Image)
+	})
 
 	t.Run("dependency validation", func(t *testing.T) {
 		t.Run("reports not ready when policy missing", func(t *testing.T) {
@@ -91,6 +155,162 @@ func TestReconcile(t *testing.T) {
 		})
 	})
 
+	t.Run("continues queued manual rebuild when webhook secret is unavailable", func(t *testing.T) {
+		ib := newWebhookImageBuild(t)
+		ib.Status.PendingRebuildRequests = []buildv1alpha1.ImageBuildRebuildRequest{{
+			ID: rebuildRequestID, OutputTag: releaseTag, Source: ib.Spec.Source,
+			BuildFile: ib.Spec.BuildFile, Output: ib.Spec.Output,
+		}}
+		r, c := newReconciler(t, ib, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		require.Empty(t, latest.Status.PendingRebuildRequests)
+		require.Equal(t, rebuildRequestID, latest.Status.LastBuildRequestID)
+		br := &shipwright.BuildRun{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ib.Namespace, Name: latest.Status.LastBuildRunRef}, br))
+		require.Equal(t, outputImageRepo+":release-1", br.Spec.Output.Image)
+	})
+
+	t.Run("drains a full rebuild queue while a new request is pending", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Annotations = map[string]string{buildv1alpha1.AnnotationKeyRebuildRequest: "release-next"}
+		ib.Status.LastBuildRunRef = "previous-buildrun"
+		ib.Status.LastBuildRequestID = "completed-request"
+		ib.Status.PendingRebuildRequests = make([]buildv1alpha1.ImageBuildRebuildRequest,
+			buildv1alpha1.MaxImageBuildRequests-1)
+		for i := range ib.Status.PendingRebuildRequests {
+			ib.Status.PendingRebuildRequests[i] = buildv1alpha1.ImageBuildRebuildRequest{
+				ID: fmt.Sprintf("request-%d", i), OutputTag: releaseTag,
+				Source: ib.Spec.Source, BuildFile: ib.Spec.BuildFile, Output: ib.Spec.Output,
+			}
+		}
+		previous := newBuildRun(ib, 1)
+		previous.Name = ib.Status.LastBuildRunRef
+		previous.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionFalse})
+		require.NoError(t, controllerutil.SetControllerReference(ib, previous, newScheme(t)))
+		r, c := newReconciler(t, ib, previous, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		require.Equal(t, "release-next", latest.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest])
+		require.Equal(t, []string{"completed-request"}, latest.Status.CompletedBuildRequestIDs)
+		require.Equal(t, "request-0", latest.Status.LastBuildRequestID)
+		require.Len(t, latest.Status.PendingRebuildRequests, buildv1alpha1.MaxImageBuildRequests-2)
+	})
+
+	t.Run("rejects invalid manual rebuild tag without creating a buildrun", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Annotations = map[string]string{buildv1alpha1.AnnotationKeyRebuildRequest: "invalid/tag"}
+		r, c := newReconciler(t, ib, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+		recorder := events.NewFakeRecorder(1)
+		r.EventRecorder = recorder
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Zero(t, res.RequeueAfter)
+		require.Contains(t, <-recorder.Events, "Warning "+ReasonInvalidRebuildRequest+" ")
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonInvalidRebuildRequest)
+		if _, exists := latest.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest]; exists {
+			t.Errorf("invalid rebuild request annotation was not cleared: got %q", latest.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest])
+		}
+		require.Empty(t, latest.Status.PendingRebuildRequests)
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Empty(t, buildRuns.Items)
+	})
+
+	t.Run("clears conflicting manual request and resumes push builds", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+		ib.Annotations = map[string]string{buildv1alpha1.AnnotationKeyRebuildRequest: releaseTag}
+		ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+			Pending: &buildv1alpha1.ImageBuildOnPushEvent{CommitSHA: commitSHA},
+		}
+		r, c := newReconciler(t, ib, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+		recorder := events.NewFakeRecorder(1)
+		r.EventRecorder = recorder
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Zero(t, res.RequeueAfter)
+		require.Contains(t, <-recorder.Events, "Warning "+ReasonConflictingBuildTriggers+" ")
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonConflictingBuildTriggers)
+		require.NotContains(t, latest.Annotations, buildv1alpha1.AnnotationKeyRebuildRequest)
+
+		res = requireReconcile(t, ctx, r, latest)
+		require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+		latest = requireImageBuild(t, ctx, c, ib)
+		require.NotNil(t, latest.Status.OnPush.LastTriggeredBuildRun)
+		buildRun := &shipwright.BuildRun{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{
+			Namespace: ib.Namespace,
+			Name:      latest.Status.OnPush.LastTriggeredBuildRun.Name,
+		}, buildRun))
+		require.Equal(t, outputImageRepo+":"+commitSHA, buildRun.Spec.Output.Image)
+	})
+
+	t.Run("rejects invalid output repository without creating a buildrun", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Spec.Output.Image = "not a valid image@@@"
+		r, c := newReconciler(t, ib, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Zero(t, res.RequeueAfter)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonInvalidOutputImage)
+		buildRuns := &shipwright.BuildRunList{}
+		require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+		require.Empty(t, buildRuns.Items)
+	})
+
+	t.Run("starts queued manual rebuild after previous build fails", func(t *testing.T) {
+		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+		ib.Status.LastBuildRunRef = "previous-buildrun"
+		ib.Status.PendingRebuildRequests = []buildv1alpha1.ImageBuildRebuildRequest{{
+			ID: "request-next", OutputTag: "release-next",
+			Source: buildv1alpha1.ImageBuildSource{
+				Type: buildv1alpha1.ImageBuildSourceTypeGit,
+				Git:  buildv1alpha1.ImageBuildGitSource{URL: "https://example.invalid/captured.git", Revision: "captured-revision"},
+			},
+			BuildFile: buildv1alpha1.ImageBuildFile{Mode: buildv1alpha1.ImageBuildFileModeAbsent},
+			Output: buildv1alpha1.ImageBuildOutput{
+				Image: outputImageRepo, PushSecret: &corev1.LocalObjectReference{Name: "captured-secret"},
+			},
+		}}
+		previous := &shipwright.BuildRun{ObjectMeta: metav1.ObjectMeta{
+			Name: ib.Status.LastBuildRunRef, Namespace: ib.Namespace,
+		}}
+		previous.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionFalse})
+		require.NoError(t, controllerutil.SetControllerReference(ib, previous, newScheme(t)))
+		r, c := newReconciler(t, ib, previous, newImageBuildPolicy(), newClusterBuildStrategy(absentStrategyName))
+
+		res := requireReconcile(t, ctx, r, ib)
+		require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+		latest := requireImageBuild(t, ctx, c, ib)
+		require.Empty(t, latest.Status.PendingRebuildRequests)
+		require.Equal(t, "request-next", latest.Status.LastBuildRequestID)
+		require.Empty(t, latest.Status.CompletedBuildRequestIDs)
+		br := &shipwright.BuildRun{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ib.Namespace, Name: latest.Status.LastBuildRunRef}, br))
+		require.Equal(t, outputImageRepo+":release-next", br.Spec.Output.Image)
+		build := &shipwright.Build{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ib.Namespace, Name: *br.Spec.Build.Name}, build))
+		require.Equal(t, "https://example.invalid/captured.git", build.Spec.Source.Git.URL)
+		require.Equal(t, "captured-revision", *build.Spec.Source.Git.Revision)
+		require.Equal(t, "captured-secret", *build.Spec.Output.PushSecret)
+
+	})
+
 	t.Run("status tracking", func(t *testing.T) {
 		t.Run("reflects spec changes across reconciliations", func(t *testing.T) {
 			policy := newImageBuildPolicy()
@@ -138,7 +358,6 @@ func TestReconcile(t *testing.T) {
 			policy := newImageBuildPolicy()
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 			ib.Status.LastBuildRunRef = deletedBuildRunName
-			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
 
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
@@ -189,23 +408,23 @@ func TestReconcile(t *testing.T) {
 			require.Zero(t, res.RequeueAfter)
 
 			latest := requireImageBuild(t, ctx, c, ib)
-			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonBuildRunConflict)
+			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionTrue, ReasonReconciled)
 		})
 
-		t.Run("reports not ready when on-commit rebuild fails", func(t *testing.T) {
+		t.Run("does not claim a conflicting provider webhook BuildRun", func(t *testing.T) {
 			policy := newImageBuildPolicy()
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
-			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit}
-			ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+			ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 				WebhookSecretRef: corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 					Key:                  webhookSecretKey,
 				},
 			}
-			ib.Status.OnCommit = &buildv1alpha1.ImageBuildOnCommitStatus{
-				Pending: &buildv1alpha1.ImageBuildOnCommitEvent{CommitSHA: "abc123"},
+			ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+				Pending: &buildv1alpha1.ImageBuildOnPushEvent{CommitSHA: commitSHA},
 			}
 
 			webhookSecret := &corev1.Secret{
@@ -221,7 +440,7 @@ func TestReconcile(t *testing.T) {
 			conflictingImageBuild := newConflictingImageBuild(ib.Namespace)
 			conflictingBuildRun := &shipwright.BuildRun{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      fmt.Sprintf("%s-buildrun-oncommit-%d", ib.Name, 1),
+					Name:      uniqueBuildName(ib.Name, "onpush", commitSHA, 1, 63),
 					Namespace: ib.Namespace,
 				},
 			}
@@ -233,7 +452,9 @@ func TestReconcile(t *testing.T) {
 			require.Zero(t, res.RequeueAfter, "AlreadyOwnedError is permanent; no scheduled requeue")
 
 			latest := requireImageBuild(t, ctx, c, ib)
-			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonBuildRunReconcileFailed)
+			require.Empty(t, latest.Status.PendingRebuildRequests)
+			ready := meta.FindStatusCondition(latest.Status.Conditions, TypeReady)
+			require.True(t, ready == nil || ready.Reason != ReasonReconciled)
 		})
 	})
 
@@ -257,7 +478,6 @@ func TestReconcile(t *testing.T) {
 			require.NoError(t, controllerutil.SetControllerReference(ib, successfulBuildRun, newScheme(t)))
 
 			ib.Status.LastBuildRunRef = successfulBuildRun.Name
-			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
 
 			r, c := newReconciler(t, ib, policy, strategy, successfulBuildRun)
 
@@ -266,6 +486,46 @@ func TestReconcile(t *testing.T) {
 
 			latest := requireImageBuild(t, ctx, c, ib)
 			require.Equal(t, ib.Spec.Output.Image+"@sha256:abc123", latest.Status.LatestImage)
+		})
+
+		t.Run("records trigger-selected BuildRun output after successful build", func(t *testing.T) {
+			policy := newImageBuildPolicy()
+			strategy := newClusterBuildStrategy(absentStrategyName)
+			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+			ib.Status.LastBuildRunRef = "successful-br"
+			successfulBuildRun := &shipwright.BuildRun{
+				ObjectMeta: metav1.ObjectMeta{Name: ib.Status.LastBuildRunRef, Namespace: ib.Namespace},
+				Spec:       shipwright.BuildRunSpec{Output: &shipwright.Image{Image: outputImageV123}},
+			}
+			successfulBuildRun.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionTrue})
+			successfulBuildRun.Status.BuildSpec = &shipwright.BuildSpec{Output: shipwright.Image{Image: ib.Spec.Output.Image}}
+			require.NoError(t, controllerutil.SetControllerReference(ib, successfulBuildRun, newScheme(t)))
+
+			r, c := newReconciler(t, ib, policy, strategy, successfulBuildRun)
+			requireReconcile(t, ctx, r, ib)
+
+			latest := requireImageBuild(t, ctx, c, ib)
+			require.Equal(t, outputImageV123, latest.Status.LatestImage)
+		})
+
+		t.Run("preserves last published image when trigger-selected build fails", func(t *testing.T) {
+			policy := newImageBuildPolicy()
+			strategy := newClusterBuildStrategy(absentStrategyName)
+			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+			ib.Status.LastBuildRunRef = "failed-br"
+			ib.Status.LatestImage = publishedImage
+			failedBuildRun := &shipwright.BuildRun{
+				ObjectMeta: metav1.ObjectMeta{Name: ib.Status.LastBuildRunRef, Namespace: ib.Namespace},
+				Spec:       shipwright.BuildRunSpec{Output: &shipwright.Image{Image: outputImageV123}},
+			}
+			failedBuildRun.Status.SetCondition(&shipwright.Condition{Type: shipwright.Succeeded, Status: corev1.ConditionFalse})
+			require.NoError(t, controllerutil.SetControllerReference(ib, failedBuildRun, newScheme(t)))
+
+			r, c := newReconciler(t, ib, policy, strategy, failedBuildRun)
+			requireReconcile(t, ctx, r, ib)
+
+			latest := requireImageBuild(t, ctx, c, ib)
+			require.Equal(t, publishedImage, latest.Status.LatestImage)
 		})
 
 		t.Run("requeues while build is running", func(t *testing.T) {
@@ -286,7 +546,6 @@ func TestReconcile(t *testing.T) {
 			require.NoError(t, controllerutil.SetControllerReference(ib, runningBuildRun, newScheme(t)))
 
 			ib.Status.LastBuildRunRef = runningBuildRun.Name
-			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
 
 			r, _ := newReconciler(t, ib, policy, strategy, runningBuildRun)
 
@@ -296,7 +555,35 @@ func TestReconcile(t *testing.T) {
 	})
 
 	t.Run("retry behavior", func(t *testing.T) {
-		t.Run("retries after interval when build run creation fails", func(t *testing.T) {
+		t.Run("starts accepted rebuild request when a push is pending", func(t *testing.T) {
+			policy := newImageBuildPolicy()
+			strategy := newClusterBuildStrategy(absentStrategyName)
+			ib := newWebhookImageBuild(t)
+			ib.Status.PendingRebuildRequests = []buildv1alpha1.ImageBuildRebuildRequest{{
+				ID: rebuildRequestID, OutputTag: releaseTag, Source: ib.Spec.Source,
+				BuildFile: ib.Spec.BuildFile, Output: ib.Spec.Output,
+			}}
+			ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{}
+			ib.Status.OnPush.Pending = &buildv1alpha1.ImageBuildOnPushEvent{
+				Ref: tagRef, CommitSHA: commitSHA,
+				ReceivedAt: metav1.NewTime(time.Now().Add(-time.Minute)),
+			}
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ib.Namespace},
+				Data: map[string][]byte{webhookSecretKey: []byte(tokenValue)}}
+			r, c := newReconciler(t, ib, policy, strategy, secret)
+
+			res := requireReconcile(t, ctx, r, ib)
+			require.Equal(t, buildRunPollInterval, res.RequeueAfter)
+
+			latest := requireImageBuild(t, ctx, c, ib)
+			require.Empty(t, latest.Status.PendingRebuildRequests)
+			require.NotEmpty(t, latest.Status.OnPush.Pending)
+			buildRuns := &shipwright.BuildRunList{}
+			require.NoError(t, c.List(ctx, buildRuns, client.InNamespace(ib.Namespace)))
+			require.Len(t, buildRuns.Items, 1)
+		})
+
+		t.Run("does not create build runs without a request", func(t *testing.T) {
 			policy := newImageBuildPolicy()
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 			strategy := newClusterBuildStrategy(absentStrategyName)
@@ -308,26 +595,26 @@ func TestReconcile(t *testing.T) {
 				NamespacedName: types.NamespacedName{Name: ib.Name, Namespace: ib.Namespace},
 			})
 			require.NoError(t, err)
-			require.Equal(t, errorRequeueInterval, res.RequeueAfter)
+			require.Zero(t, res.RequeueAfter)
 
 			latest := requireImageBuild(t, ctx, c, ib)
-			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionFalse, ReasonBuildRunReconcileFailed)
+			requireCondition(t, latest.Status.Conditions, TypeReady, metav1.ConditionTrue, ReasonReconciled)
 		})
 
-		t.Run("delays rebuild when commit received recently", func(t *testing.T) {
+		t.Run("debounces a provider webhook event before creating its BuildRun", func(t *testing.T) {
 			policy := newImageBuildPolicy()
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
-			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit}
-			ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+			ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush}
+			ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 				WebhookSecretRef: corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 					Key:                  webhookSecretKey,
 				},
 			}
-			ib.Status.OnCommit = &buildv1alpha1.ImageBuildOnCommitStatus{
-				Pending: &buildv1alpha1.ImageBuildOnCommitEvent{
+			ib.Status.OnPush = &buildv1alpha1.ImageBuildOnPushStatus{
+				Pending: &buildv1alpha1.ImageBuildOnPushEvent{
 					CommitSHA:  commitSHA,
 					ReceivedAt: metav1.NewTime(time.Now()),
 				},
@@ -346,14 +633,14 @@ func TestReconcile(t *testing.T) {
 			r, _ := newReconciler(t, ib, policy, strategy, webhookSecret)
 
 			res := requireReconcile(t, ctx, r, ib)
-			require.NotZero(t, res.RequeueAfter)
-			require.LessOrEqual(t, res.RequeueAfter, onCommitDebounce)
+			require.Positive(t, res.RequeueAfter)
 		})
 	})
 
 	t.Run("error handling", func(t *testing.T) {
-		t.Run("retries when prerequisite setup fails", func(t *testing.T) {
+		t.Run("readiness checks do not require metadata patch when policy is missing", func(t *testing.T) {
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
+			ib.Labels = map[string]string{buildv1alpha1.LabelKeyOnPushEnabled: "false"}
 
 			baseReconciler, baseClient := newReconciler(t, ib)
 			r := &Reconciler{
@@ -364,7 +651,7 @@ func TestReconcile(t *testing.T) {
 			res, err := r.Reconcile(ctx, ctrl.Request{
 				NamespacedName: types.NamespacedName{Name: ib.Name, Namespace: ib.Namespace},
 			})
-			require.Error(t, err)
+			require.NoError(t, err)
 			require.Equal(t, errorRequeueInterval, res.RequeueAfter)
 		})
 
@@ -390,11 +677,17 @@ func TestReconcile(t *testing.T) {
 			policy := newImageBuildPolicy()
 			ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 			ib.Status.LastBuildRunRef = "some-br"
-			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
+			ib.Status.PendingRebuildRequests = []buildv1alpha1.ImageBuildRebuildRequest{{
+				ID: rebuildRequestID, Source: ib.Spec.Source, BuildFile: ib.Spec.BuildFile, Output: ib.Spec.Output,
+			}}
 
 			strategy := newClusterBuildStrategy(absentStrategyName)
 
-			r, _ := newReconciler(t, ib, policy, strategy)
+			r, c := newReconciler(t, ib, policy, strategy)
+			require.NoError(t, c.Status().Update(ctx, ib))
+			stored := &buildv1alpha1.ImageBuild{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ib), stored))
+			require.Equal(t, "some-br", stored.Status.LastBuildRunRef)
 			r.Client = &getErrorClient{Client: r.Client, err: errFake}
 
 			res, err := r.Reconcile(ctx, ctrl.Request{
@@ -410,7 +703,6 @@ func TestReconcile(t *testing.T) {
 			ib.Status.BuildRef = buildNameFor(ib)
 			ib.Status.ObservedGeneration = ib.Generation
 			ib.Status.LastBuildRunRef = existingBuildRunName
-			require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
 
 			strategy := newClusterBuildStrategy(absentStrategyName)
 			existingBuildRun := &shipwright.BuildRun{
@@ -466,14 +758,12 @@ func TestReconcileBuildRun(t *testing.T) {
 	t.Run("surfaces unexpected errors without changing status", func(t *testing.T) {
 		ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 		ib.Status.LastBuildRunRef = "some-br"
-		require.NoError(t, (&Reconciler{}).recordBuildSpec(ib))
 
 		r, c := newReconciler(t, ib)
 		r.Client = &getErrorClient{Client: r.Client, err: errFake}
 
-		br, requeue, err := r.reconcileBuildRun(ctx, ib)
+		br, err := r.reconcileBuildRun(ctx, ib)
 		require.Nil(t, br)
-		require.Nil(t, requeue)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, errBuildRunFailed)
 
@@ -489,9 +779,9 @@ func newWebhookImageBuild(t *testing.T) *buildv1alpha1.ImageBuild {
 
 	ib := newImageBuild("ib-"+t.Name(), "ns-"+t.Name())
 	ib.Spec.Rebuild = &buildv1alpha1.ImageBuildRebuild{
-		Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit,
+		Mode: buildv1alpha1.ImageBuildRebuildModeOnPush,
 	}
-	ib.Spec.OnCommit = &buildv1alpha1.ImageBuildOnCommit{
+	ib.Spec.OnPush = &buildv1alpha1.ImageBuildOnPush{
 		WebhookSecretRef: corev1.SecretKeySelector{
 			LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 			Key:                  webhookSecretKey,
@@ -536,7 +826,6 @@ func TestReconcileDefaultBuildRun(t *testing.T) {
 		}
 
 		r, _ := newReconciler(t, ib, lastBuildRun)
-		require.NoError(t, r.recordBuildSpec(ib))
 
 		br, err := r.reconcileDefaultBuildRun(ctx, ib)
 		require.NoError(t, err)
@@ -549,7 +838,6 @@ func TestReconcileDefaultBuildRun(t *testing.T) {
 		ib.Status.LastBuildRunRef = "deleted-br"
 
 		r, _ := newReconciler(t, ib)
-		require.NoError(t, r.recordBuildSpec(ib))
 
 		br, err := r.reconcileDefaultBuildRun(ctx, ib)
 		require.NoError(t, err)

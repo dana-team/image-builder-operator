@@ -32,14 +32,21 @@ const (
 )
 
 var (
-	errWebhookSecretMissing    = errors.New("webhook secret not found")
-	errWebhookSecretInvalidKey = errors.New("webhook secret key not found")
-	errBuildRunFailed          = errors.New("buildrun reconciliation failed")
+	errWebhookSecretMissing     = errors.New("webhook secret not found")
+	errWebhookSecretInvalidKey  = errors.New("webhook secret key not found")
+	errBuildRunFailed           = errors.New("buildrun reconciliation failed")
+	errInvalidRebuildRequest    = errors.New("invalid rebuild request")
+	errRebuildAnnotationChanged = errors.New("rebuild request annotation changed")
+	errConflictingBuildTriggers = errors.New("on-push and annotation rebuild triggers cannot be enabled together")
+	errRebuildQueueFull         = errors.New("rebuild request queue is full")
+	errInvalidOutputImage       = errors.New("invalid output image")
+	errInvalidImageTag          = errors.New("invalid container image tag")
 )
 
 // Reconciler reconciles ImageBuild resources.
 type Reconciler struct {
 	client.Client
+	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	EventRecorder events.EventRecorder
 }
@@ -52,7 +59,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="events.k8s.io",resources=events,verbs=get;list;watch;create;patch;update
 // +kubebuilder:rbac:groups=shipwright.io,resources=builds,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=shipwright.io,resources=clusterbuildstrategies,verbs=get;list;watch
-// +kubebuilder:rbac:groups=shipwright.io,resources=buildruns,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=shipwright.io,resources=buildruns,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 // SetupWithManager registers the controller and its watches with the given manager.
@@ -81,50 +88,183 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to get ImageBuild: %w", err)
 	}
-
-	if err := r.ensureOnCommitLabel(ctx, imageBuild); err != nil {
+	if err := r.ensureOnPushLabel(ctx, imageBuild); err != nil {
 		return ctrl.Result{RequeueAfter: errorRequeueInterval}, err
 	}
-	if err := r.validateWebhookSecret(ctx, imageBuild); err != nil {
-		if errors.Is(err, errWebhookSecretMissing) || errors.Is(err, errWebhookSecretInvalidKey) {
-			return ctrl.Result{RequeueAfter: errorRequeueInterval}, nil
-		}
+	if err := r.clearDisabledOnPushEvent(ctx, imageBuild); err != nil {
 		return ctrl.Result{RequeueAfter: errorRequeueInterval}, err
 	}
-
-	if err := r.reconcileBuild(ctx, imageBuild); err != nil {
+	if err := validateOutputImage(imageBuild.Spec.Output.Image); err != nil {
+		r.setNotReady(ctx, imageBuild, ReasonInvalidOutputImage, err.Error())
+		return ctrl.Result{}, nil
+	}
+	_, earlyResult, err := r.handleRebuildTag(ctx, imageBuild)
+	if earlyResult != nil {
+		return *earlyResult, err
+	}
+	if err != nil {
+		return ctrl.Result{RequeueAfter: errorRequeueInterval}, err
+	}
+	webhookSecretReady, result, done, err := r.prepareBuild(ctx, imageBuild)
+	if done {
+		return result, err
+	}
+	buildRun, pushRequeue, err := r.selectBuildRun(ctx, imageBuild)
+	if err != nil {
 		var alreadyOwned *controllerutil.AlreadyOwnedError
 		if errors.As(err, &alreadyOwned) {
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{RequeueAfter: errorRequeueInterval}, nil
+		if errors.Is(err, errBuildRunFailed) {
+			return ctrl.Result{RequeueAfter: errorRequeueInterval}, nil
+		}
+		r.setNotReady(ctx, imageBuild, ReasonBuildRunReconcileFailed, err.Error())
+		return ctrl.Result{}, err
 	}
-
-	buildRun, requeueAfter, err := r.reconcileBuildRun(ctx, imageBuild)
-	if err != nil {
-		if !errors.Is(err, errBuildRunFailed) {
+	if hasUncompletedRebuildRequest(imageBuild) &&
+		((imageBuild.Status.OnPush != nil && imageBuild.Status.OnPush.Pending != nil) || !webhookSecretReady) {
+		_, err = r.reconcileStatus(ctx, imageBuild, buildRun)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-		requeue := errorRequeueInterval
-		var alreadyOwned *controllerutil.AlreadyOwnedError
-		if errors.As(err, &alreadyOwned) {
-			requeue = 0
+		if retentionErr := r.reconcileBuildRunRetention(ctx, imageBuild); retentionErr != nil {
+			return ctrl.Result{RequeueAfter: errorRequeueInterval}, retentionErr
 		}
-		return ctrl.Result{RequeueAfter: requeue}, nil
+		return ctrl.Result{RequeueAfter: buildRunPollInterval}, nil
 	}
-	if requeueAfter != nil {
-		return ctrl.Result{RequeueAfter: *requeueAfter}, nil
-	}
-
 	poll, err := r.reconcileStatus(ctx, imageBuild, buildRun)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if retentionErr := r.reconcileBuildRunRetention(ctx, imageBuild); retentionErr != nil {
+		return ctrl.Result{RequeueAfter: errorRequeueInterval}, retentionErr
+	}
 	if poll {
 		return ctrl.Result{RequeueAfter: buildRunPollInterval}, nil
 	}
+	if pushRequeue != nil {
+		return ctrl.Result{RequeueAfter: *pushRequeue}, nil
+	}
 
 	return ctrl.Result{}, nil
+}
+
+func (r *Reconciler) handleRebuildTag(
+	ctx context.Context,
+	imageBuild *buildv1alpha1.ImageBuild,
+) (bool, *ctrl.Result, error) {
+	queueFull := false
+	if err := r.captureRebuildTag(ctx, imageBuild); err != nil {
+		switch {
+		case errors.Is(err, errRebuildAnnotationChanged):
+			result := ctrl.Result{RequeueAfter: errorRequeueInterval}
+			return false, &result, nil
+		case errors.Is(err, errConflictingBuildTriggers):
+			if clearErr := r.clearRebuildTagAnnotation(
+				ctx, imageBuild, imageBuild.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest], "",
+			); clearErr != nil {
+				result := ctrl.Result{RequeueAfter: errorRequeueInterval}
+				return false, &result, clearErr
+			}
+			r.setNotReady(ctx, imageBuild, ReasonConflictingBuildTriggers, err.Error())
+			r.recordRejectedRebuildRequest(imageBuild, ReasonConflictingBuildTriggers, err)
+			result := ctrl.Result{}
+			return false, &result, nil
+		case errors.Is(err, errRebuildQueueFull):
+			queueFull = true
+		case errors.Is(err, errInvalidRebuildRequest):
+			if clearErr := r.clearRebuildTagAnnotation(
+				ctx, imageBuild, imageBuild.Annotations[buildv1alpha1.AnnotationKeyRebuildRequest], "",
+			); clearErr != nil {
+				result := ctrl.Result{RequeueAfter: errorRequeueInterval}
+				return false, &result, clearErr
+			}
+			r.setNotReady(ctx, imageBuild, ReasonInvalidRebuildRequest, err.Error())
+			r.recordRejectedRebuildRequest(imageBuild, ReasonInvalidRebuildRequest, err)
+			result := ctrl.Result{}
+			return false, &result, nil
+		default:
+			return false, nil, err
+		}
+	}
+	if queueFull && r.EventRecorder != nil {
+		r.EventRecorder.Eventf(imageBuild, nil, corev1.EventTypeWarning, ReasonRebuildQueueFull, "Reconcile",
+			"Rebuild request remains pending because the accepted request queue is full")
+	}
+	return queueFull, nil, nil
+}
+
+func (r *Reconciler) recordRejectedRebuildRequest(
+	imageBuild *buildv1alpha1.ImageBuild,
+	reason string,
+	err error,
+) {
+	if r.EventRecorder == nil {
+		return
+	}
+	r.EventRecorder.Eventf(imageBuild, nil, corev1.EventTypeWarning, reason, "Reconcile",
+		"Rejected rebuild request: %s", err)
+}
+
+func (r *Reconciler) prepareBuild(
+	ctx context.Context,
+	imageBuild *buildv1alpha1.ImageBuild,
+) (bool, ctrl.Result, bool, error) {
+	webhookSecretReady := true
+	if err := r.validateWebhookSecret(ctx, imageBuild); err != nil {
+		if errors.Is(err, errWebhookSecretMissing) || errors.Is(err, errWebhookSecretInvalidKey) {
+			webhookSecretReady = false
+			if !hasUncompletedRebuildRequest(imageBuild) {
+				return false, ctrl.Result{RequeueAfter: errorRequeueInterval}, true, nil
+			}
+		} else {
+			return false, ctrl.Result{RequeueAfter: errorRequeueInterval}, true, err
+		}
+	}
+	if err := r.reconcileBuild(ctx, imageBuild); err != nil {
+		var alreadyOwned *controllerutil.AlreadyOwnedError
+		if errors.As(err, &alreadyOwned) {
+			return webhookSecretReady, ctrl.Result{}, true, nil
+		}
+		return webhookSecretReady, ctrl.Result{RequeueAfter: errorRequeueInterval}, true, nil
+	}
+	return webhookSecretReady, ctrl.Result{}, false, nil
+}
+
+func (r *Reconciler) selectBuildRun(
+	ctx context.Context,
+	ib *buildv1alpha1.ImageBuild,
+) (*shipwright.BuildRun, *time.Duration, error) {
+	buildRun, err := r.reconcileBuildRun(ctx, ib)
+	if err != nil {
+		return nil, nil, err
+	}
+	push, requeue, err := r.reconcileOnPushBuildRun(ctx, ib)
+	if push != nil {
+		buildRun = push
+	}
+	return buildRun, requeue, err
+}
+
+func (r *Reconciler) ensureOnPushLabel(ctx context.Context, ib *buildv1alpha1.ImageBuild) error {
+	desired := "false"
+	if ib.Spec.Rebuild != nil && ib.Spec.Rebuild.Mode == buildv1alpha1.ImageBuildRebuildModeOnPush {
+		desired = "true"
+	}
+
+	if ib.Labels == nil {
+		ib.Labels = make(map[string]string)
+	}
+	if ib.Labels[buildv1alpha1.LabelKeyOnPushEnabled] == desired {
+		return nil
+	}
+
+	orig := ib.DeepCopy()
+	ib.Labels[buildv1alpha1.LabelKeyOnPushEnabled] = desired
+	if err := r.Patch(ctx, ib, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("failed to patch on-push label: %w", err)
+	}
+	return nil
 }
 
 func (r *Reconciler) reconcileStatus(
@@ -156,7 +296,6 @@ func (r *Reconciler) reconcileStatus(
 			return false, err
 		}
 	}
-
 	cond := meta.FindStatusCondition(imageBuild.Status.Conditions, TypeBuildSucceeded)
 	if cond != nil && cond.Status == metav1.ConditionUnknown {
 		return true, nil
@@ -178,13 +317,7 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, imageBuild *buildv1alph
 		return fmt.Errorf("failed to get ImageBuildPolicy: %w", err)
 	}
 
-	present := policy.Spec.ClusterBuildStrategy.BuildFile.Present
-	absent := policy.Spec.ClusterBuildStrategy.BuildFile.Absent
-
-	selectedStrategyName := absent
-	if imageBuild.Spec.BuildFile.Mode == buildv1alpha1.ImageBuildFileModePresent {
-		selectedStrategyName = present
-	}
+	selectedStrategyName := strategyNameFor(policy, imageBuild.Spec.BuildFile.Mode)
 
 	if err := r.ensureBuild(ctx, imageBuild, policy, selectedStrategyName); err != nil {
 		var (
@@ -212,49 +345,27 @@ func (r *Reconciler) reconcileBuild(ctx context.Context, imageBuild *buildv1alph
 	return nil
 }
 
-// reconcileDefaultBuildRun creates a new BuildRun when the spec has changed,
-// or returns the existing one otherwise.
+// reconcileDefaultBuildRun returns the most recent BuildRun, if one exists.
 func (r *Reconciler) reconcileDefaultBuildRun(
 	ctx context.Context,
 	imageBuild *buildv1alpha1.ImageBuild,
 ) (*shipwright.BuildRun, error) {
-	if r.isSpecDrifted(ctx, imageBuild) {
-		br, err := r.ensureBuildRun(ctx, imageBuild)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errBuildRunFailed, err)
-		}
-
-		if err := r.recordBuildSpec(imageBuild); err != nil {
-			return nil, fmt.Errorf("failed to record build spec: %w", err)
-		}
-		if err := r.Update(ctx, imageBuild); err != nil {
-			return nil, fmt.Errorf("failed to update ImageBuild: %w", err)
-		}
-
-		return br, nil
-	}
-
 	return r.getLastBuildRun(ctx, imageBuild)
 }
 
-// reconcileBuildRun reconciles the active or required BuildRun for the given ImageBuild.
-// It tries on-commit rebuild first, then falls back to spec-change BuildRun creation.
+// reconcileBuildRun processes an explicit request or returns the most recent BuildRun.
 // On failure it patches the Ready condition with the appropriate reason.
 func (r *Reconciler) reconcileBuildRun(
 	ctx context.Context,
 	ib *buildv1alpha1.ImageBuild,
-) (*shipwright.BuildRun, *time.Duration, error) {
-	if buildRun, requeueAfter, err := r.reconcileOnCommitBuildRun(ctx, ib); err != nil {
-		r.setNotReady(ctx, ib, ReasonBuildRunReconcileFailed, err.Error())
-		return nil, nil, fmt.Errorf("%w: %w", errBuildRunFailed, err)
-	} else if requeueAfter != nil || buildRun != nil {
-		return buildRun, requeueAfter, nil
+) (*shipwright.BuildRun, error) {
+	if br, err := r.reconcileRebuildRequest(ctx, ib); err != nil || br != nil {
+		return br, err
 	}
-
 	buildRun, err := r.reconcileDefaultBuildRun(ctx, ib)
 	if err != nil {
 		if !errors.Is(err, errBuildRunFailed) {
-			return nil, nil, err
+			return nil, err
 		}
 		reason := ReasonBuildRunReconcileFailed
 		var alreadyOwned *controllerutil.AlreadyOwnedError
@@ -262,19 +373,19 @@ func (r *Reconciler) reconcileBuildRun(
 			reason = ReasonBuildRunConflict
 		}
 		r.setNotReady(ctx, ib, reason, err.Error())
-		return nil, nil, err
+		return nil, err
 	}
 
-	return buildRun, nil, nil
+	return buildRun, nil
 }
 
 func (r *Reconciler) validateWebhookSecret(ctx context.Context, ib *buildv1alpha1.ImageBuild) error {
-	if ib.Spec.OnCommit == nil {
+	if ib.Spec.OnPush == nil {
 		return nil
 	}
 
-	secretName := ib.Spec.OnCommit.WebhookSecretRef.Name
-	secretKey := ib.Spec.OnCommit.WebhookSecretRef.Key
+	secretName := ib.Spec.OnPush.WebhookSecretRef.Name
+	secretKey := ib.Spec.OnPush.WebhookSecretRef.Key
 
 	secret := &corev1.Secret{}
 	key := client.ObjectKey{

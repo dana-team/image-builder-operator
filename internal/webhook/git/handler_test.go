@@ -64,6 +64,24 @@ func TestServeHTTP(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, rr.Code)
 	})
 
+	t.Run("accepts branch push", func(t *testing.T) {
+		ib := newOnPushImageBuild(gitlabRepoURL)
+		c := newClient(t,
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ib.Namespace}, Data: map[string][]byte{webhookSecretKey: []byte(fakeToken)}},
+			ib,
+		)
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, WebhookPath, bytes.NewBufferString(gitlabPushPayload(gitlabRepoURL)))
+		req.Header.Set(gitlabEventHeader, gitlabPushHook)
+		req.Header.Set(gitlabAuthHeader, fakeToken)
+		rr := httptest.NewRecorder()
+
+		(&Handler{Client: c}).ServeHTTP(rr, req)
+		require.Equal(t, http.StatusAccepted, rr.Code)
+		updated := &buildv1alpha1.ImageBuild{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(ib), updated))
+		require.Len(t, pendingPushEvents(t, updated), 1)
+	})
+
 	t.Run("fails on list error", func(t *testing.T) {
 		c := newClient(t)
 		h := &Handler{Client: &listErrorClient{Client: c, err: errFake}}
@@ -78,7 +96,7 @@ func TestServeHTTP(t *testing.T) {
 	})
 
 	t.Run("rejects unauthenticated webhook", func(t *testing.T) {
-		ib := newOnCommitImageBuild(gitlabRepoURL)
+		ib := newOnPushImageBuild(gitlabRepoURL)
 		c := newClient(t,
 			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ib.Namespace}, Data: map[string][]byte{webhookSecretKey: []byte("expected")}},
 			ib,
@@ -95,7 +113,7 @@ func TestServeHTTP(t *testing.T) {
 	})
 
 	t.Run("fails when webhook secret key missing", func(t *testing.T) {
-		ib := newOnCommitImageBuild(gitlabRepoURL)
+		ib := newOnPushImageBuild(gitlabRepoURL)
 		c := newClient(t,
 			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ib.Namespace}, Data: map[string][]byte{}},
 			ib,
@@ -182,7 +200,7 @@ func TestServeHTTP(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ib := newOnCommitImageBuild(tc.repoURL)
+			ib := newOnPushImageBuild(tc.repoURL)
 			c := newClient(t,
 				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: webhookSecretName, Namespace: ib.Namespace}, Data: map[string][]byte{webhookSecretKey: tc.secret}},
 				ib,
@@ -195,11 +213,11 @@ func TestServeHTTP(t *testing.T) {
 
 			updated := &buildv1alpha1.ImageBuild{}
 			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(ib), updated))
-			require.NotNil(t, updated.Status.OnCommit, "OnCommit status should be set")
-			require.NotNil(t, updated.Status.OnCommit.Pending, "Pending commit should be set")
-			require.Equal(t, "abc", updated.Status.OnCommit.Pending.CommitSHA)
+			requests := pendingPushEvents(t, updated)
+			require.Equal(t, "abc", requests[0].CommitSHA)
 		})
 	}
+
 }
 
 func TestRepoIdentity(t *testing.T) {
@@ -207,6 +225,14 @@ func TestRepoIdentity(t *testing.T) {
 		remoteURL := "foo"
 		require.Equal(t, normalizeRepoURL(remoteURL), repoIdentity(remoteURL))
 	})
+}
+
+func pendingPushEvents(t *testing.T, ib *buildv1alpha1.ImageBuild) []buildv1alpha1.ImageBuildOnPushEvent {
+	t.Helper()
+	if ib.Status.OnPush == nil || ib.Status.OnPush.Pending == nil {
+		return nil
+	}
+	return []buildv1alpha1.ImageBuildOnPushEvent{*ib.Status.OnPush.Pending}
 }
 
 func newGitHubPushRequest(body, secret []byte) *http.Request {
@@ -237,15 +263,15 @@ func newClient(t *testing.T, objs ...client.Object) client.Client {
 		Build()
 }
 
-func newOnCommitImageBuild(url string) *buildv1alpha1.ImageBuild {
+func newOnPushImageBuild(url string) *buildv1alpha1.ImageBuild {
 	return &buildv1alpha1.ImageBuild{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "ib",
 			Namespace: "ns",
-			Labels:    map[string]string{buildv1alpha1.LabelKeyOnCommitEnabled: "true"},
+			Labels:    map[string]string{buildv1alpha1.LabelKeyOnPushEnabled: "true"},
 		},
 		Spec: buildv1alpha1.ImageBuildSpec{
-			OnCommit: &buildv1alpha1.ImageBuildOnCommit{
+			OnPush: &buildv1alpha1.ImageBuildOnPush{
 				WebhookSecretRef: corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: webhookSecretName},
 					Key:                  webhookSecretKey,
@@ -253,8 +279,8 @@ func newOnCommitImageBuild(url string) *buildv1alpha1.ImageBuild {
 			},
 			Source:    buildv1alpha1.ImageBuildSource{Type: buildv1alpha1.ImageBuildSourceTypeGit, Git: buildv1alpha1.ImageBuildGitSource{URL: url, Revision: revisionMain}},
 			BuildFile: buildv1alpha1.ImageBuildFile{Mode: buildv1alpha1.ImageBuildFileModeAbsent},
-			Output:    buildv1alpha1.ImageBuildOutput{Image: "registry.example.com/team/app:v1"},
-			Rebuild:   &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnCommit},
+			Output:    buildv1alpha1.ImageBuildOutput{Image: "registry.example.com/team/app"},
+			Rebuild:   &buildv1alpha1.ImageBuildRebuild{Mode: buildv1alpha1.ImageBuildRebuildModeOnPush},
 		},
 	}
 }
