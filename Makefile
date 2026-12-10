@@ -21,7 +21,7 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate RBAC, CRD and Webhook manifests.
-	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./api/..." paths="./internal/controller/imagebuild/..." output:crd:artifacts:config=config/crd/bases
 
 .PHONY: sync-helm-crds
 sync-helm-crds: manifests ## Sync CRDs to Helm chart.

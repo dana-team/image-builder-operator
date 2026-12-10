@@ -18,5 +18,5 @@ A Helm chart for the Image Builder Operator
 | imageBuildPolicy.clusterBuildStrategy.buildFile.present | string | `"buildah-strategy-managed-push"` | Strategy name when the source indicates a file-based build. |
 | imageBuildPolicy.enabled | bool | `true` | Enable or disable creation of the ImageBuildPolicy resource by Helm. |
 | imageBuildPolicy.retention | object | `{"failedLimit":5,"succeededLimit":10}` | Default completed-build retention on the ImageBuildPolicy (spec.retention). Set to null to omit. |
-| onCommit.enabled | bool | `false` | Enable OnCommit webhook triggers and associated service. |
+| onPush.enabled | bool | `false` | Enable OnPush webhook triggers and associated service. |
 

@@ -56,8 +56,8 @@ spec:
                 required:
                 - mode
                 type: object
-              onCommit:
-                description: OnCommit configures webhook-triggered rebuilds.
+              onPush:
+                description: OnPush configures webhook-triggered rebuilds.
                 properties:
                   webhookSecretRef:
                     description: WebhookSecretRef references the Secret used to verify
@@ -119,7 +119,7 @@ spec:
                   mode:
                     description: Mode selects the rebuild strategy.
                     enum:
-                    - OnCommit
+                    - OnPush
                     type: string
                 required:
                 - mode
@@ -208,6 +208,11 @@ spec:
             - output
             - source
             type: object
+            x-kubernetes-validations:
+            - message: output.image must be a writable image reference without a digest
+              rule: '!has(self.output.image) || !self.output.image.contains(''@'')'
+            - message: output.image must include a valid writable image tag
+              rule: self.output.image.matches('^[^@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$')
           status:
             description: Status defines the observed state of the ImageBuild.
             properties:
@@ -293,9 +298,26 @@ spec:
                   controller.
                 format: int64
                 type: integer
-              onCommit:
-                description: OnCommit stores on-commit trigger state.
+              onPush:
+                description: OnPush stores push-trigger state.
                 properties:
+                  completed:
+                    description: Completed contains the most recent completed push
+                      event keys for deduplication.
+                    items:
+                      description: ImageBuildOnPushEventKey identifies a completed
+                        push event for deduplication.
+                      properties:
+                        commitSHA:
+                          type: string
+                        ref:
+                          type: string
+                      required:
+                      - commitSHA
+                      - ref
+                      type: object
+                    maxItems: 100
+                    type: array
                   lastReceived:
                     description: LastReceived is the last received webhook event.
                     properties:
@@ -313,7 +335,7 @@ spec:
                     type: object
                   lastTriggeredBuildRun:
                     description: LastTriggeredBuildRun references the last BuildRun
-                      created from an on-commit trigger.
+                      created from a push trigger.
                     properties:
                       commitSHA:
                         description: CommitSHA is the commit SHA that triggered the
@@ -321,35 +343,154 @@ spec:
                         type: string
                       name:
                         description: Name is the name of the last BuildRun created
-                          from an on-commit trigger.
+                          from a push trigger.
+                        type: string
+                      ref:
+                        description: Ref is the branch or tag ref that triggered the
+                          last BuildRun.
                         type: string
                       triggeredAt:
                         description: TriggeredAt is when the last BuildRun was created
-                          from an on-commit trigger.
+                          from a push trigger.
                         format: date-time
                         type: string
                     type: object
                   pending:
-                    description: Pending is the latest pending on-commit trigger.
-                    properties:
-                      commitSHA:
-                        description: CommitSHA is the commit SHA from the webhook
-                          payload.
-                        type: string
-                      receivedAt:
-                        description: ReceivedAt is when the webhook was received.
-                        format: date-time
-                        type: string
-                      ref:
-                        description: Ref is the git ref from the webhook payload.
-                        type: string
-                    type: object
+                    description: Pending is the FIFO queue of push triggers waiting
+                      to build.
+                    items:
+                      description: ImageBuildOnPushEvent records the details of a
+                        received webhook event.
+                      properties:
+                        commitSHA:
+                          description: CommitSHA is the commit SHA from the webhook
+                            payload.
+                          type: string
+                        receivedAt:
+                          description: ReceivedAt is when the webhook was received.
+                          format: date-time
+                          type: string
+                        ref:
+                          description: Ref is the git ref from the webhook payload.
+                          type: string
+                      type: object
+                    maxItems: 100
+                    type: array
                   triggerCounter:
                     description: TriggerCounter is used to derive deterministic BuildRun
-                      names for on-commit triggers.
+                      names for push triggers.
                     format: int64
                     type: integer
                 type: object
+              pendingRebuildRequests:
+                description: PendingRebuildRequests stores rebuild requests waiting
+                  for an active build to finish.
+                items:
+                  description: ImageBuildRebuildRequest captures the inputs for one
+                    on-demand build.
+                  properties:
+                    buildFile:
+                      description: ImageBuildFile configures the build strategy based
+                        on the presence of a Dockerfile/Containerfile.
+                      properties:
+                        mode:
+                          description: |-
+                            Mode selects whether the source is expected to contain a Dockerfile/Containerfile.
+                            Present: use a buildfile-based strategy; Absent: use a non-buildfile-based strategy.
+                          enum:
+                          - Present
+                          - Absent
+                          type: string
+                      required:
+                      - mode
+                      type: object
+                    output:
+                      description: ImageBuildOutput defines where the built image
+                        is pushed.
+                      properties:
+                        image:
+                          description: Image is the reference of the image.
+                          minLength: 1
+                          type: string
+                        pushSecret:
+                          description: PushSecret describes the secret name for pushing
+                            a container image.
+                          properties:
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      required:
+                      - image
+                      type: object
+                    source:
+                      description: ImageBuildSource describes the source code location
+                        for an ImageBuild.
+                      properties:
+                        contextDir:
+                          description: |-
+                            ContextDir is a path to a subdirectory within the source code that should
+                            be used as the build root directory.
+                          type: string
+                        git:
+                          description: Git contains the details for obtaining source
+                            code from a git repository.
+                          properties:
+                            cloneSecret:
+                              description: |-
+                                CloneSecret references a Secret that contains credentials to access the
+                                repository.
+                              properties:
+                                name:
+                                  default: ""
+                                  description: |-
+                                    Name of the referent.
+                                    This field is effectively required, but due to backwards compatibility is
+                                    allowed to be empty. Instances of this type with an empty value here are
+                                    almost certainly wrong.
+                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                  type: string
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            revision:
+                              description: |-
+                                Revision describes the Git revision (e.g., branch, tag, commit SHA, etc.)
+                                to fetch.
+                              type: string
+                            url:
+                              description: URL describes the URL of the Git repository.
+                              minLength: 1
+                              type: string
+                          required:
+                          - url
+                          type: object
+                        type:
+                          description: |-
+                            Type is the type of source code used as input for the build.
+                            Supported values: "Git".
+                          enum:
+                          - Git
+                          type: string
+                      required:
+                      - git
+                      - type
+                      type: object
+                    value:
+                      type: string
+                  required:
+                  - buildFile
+                  - output
+                  - source
+                  - value
+                  type: object
+                type: array
             type: object
         type: object
     served: true
