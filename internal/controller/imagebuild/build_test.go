@@ -17,6 +17,7 @@ import (
 const (
 	imageBuildName = "test-ib"
 	namespace      = "test-ns"
+	tagRef         = "refs/tags/v1.2.3"
 )
 
 func TestNewBuild(t *testing.T) {

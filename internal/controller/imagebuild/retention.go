@@ -1,9 +1,16 @@
 package imagebuild
 
 import (
+	"context"
+	"fmt"
+	"sort"
+
 	buildv1alpha1 "github.com/dana-team/image-builder-operator/api/v1alpha1"
 	shipwright "github.com/shipwright-io/build/pkg/apis/build/v1beta1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func hasRetentionParams(r *buildv1alpha1.Retention) bool {
@@ -54,4 +61,101 @@ func uintFromNonNegativeInt32(v int32) uint {
 		return 0
 	}
 	return uint(v)
+}
+
+func (r *Reconciler) reconcileBuildRunRetention(ctx context.Context, ib *buildv1alpha1.ImageBuild) error {
+	buildRuns := &shipwright.BuildRunList{}
+	if err := r.List(ctx, buildRuns, client.InNamespace(ib.Namespace), client.MatchingLabels{
+		buildv1alpha1.LabelKeyParentImageBuild: ib.Name,
+	}); err != nil {
+		return fmt.Errorf("failed to list BuildRuns for ImageBuild %q: %w", ib.Name, err)
+	}
+
+	build := &shipwright.Build{}
+	key := client.ObjectKey{Namespace: ib.Namespace, Name: buildNameFor(ib)}
+	if err := r.Get(ctx, key, build); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get Build retention for ImageBuild %q: %w", ib.Name, err)
+	}
+
+	var succeeded, failed []*shipwright.BuildRun
+	for i := range buildRuns.Items {
+		buildRun := &buildRuns.Items[i]
+		if !metav1.IsControlledBy(buildRun, ib) {
+			continue
+		}
+		if isActiveBuildRun(buildRun) {
+			continue
+		}
+		if buildRun.IsSuccessful() {
+			succeeded = append(succeeded, buildRun)
+		} else {
+			failed = append(failed, buildRun)
+		}
+		if err := r.deleteCompletedBuild(ctx, ib, buildRun); err != nil {
+			return err
+		}
+	}
+
+	if build.Spec.Retention == nil {
+		return nil
+	}
+	if err := r.pruneBuildRuns(ctx, ib, succeeded, build.Spec.Retention.SucceededLimit); err != nil {
+		return err
+	}
+	return r.pruneBuildRuns(ctx, ib, failed, build.Spec.Retention.FailedLimit)
+}
+
+func (r *Reconciler) deleteCompletedBuild(
+	ctx context.Context,
+	ib *buildv1alpha1.ImageBuild,
+	br *shipwright.BuildRun,
+) error {
+	buildName := br.Spec.BuildName()
+	if buildName == "" || buildName == buildNameFor(ib) {
+		return nil
+	}
+	build := &shipwright.Build{}
+	if err := r.Get(ctx, client.ObjectKey{Name: buildName, Namespace: ib.Namespace}, build); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get completed Build %q: %w", buildName, err)
+	}
+	if !metav1.IsControlledBy(build, ib) {
+		return nil
+	}
+	if err := r.Delete(ctx, build); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to delete completed Build %q: %w", buildName, err)
+	}
+	return nil
+}
+
+func (r *Reconciler) pruneBuildRuns(
+	ctx context.Context,
+	ib *buildv1alpha1.ImageBuild,
+	buildRuns []*shipwright.BuildRun,
+	limit *uint,
+) error {
+	if limit == nil || uint(len(buildRuns)) <= *limit {
+		return nil
+	}
+	sort.Slice(buildRuns, func(i, j int) bool {
+		return buildRunCompletionTime(buildRuns[i]).After(buildRunCompletionTime(buildRuns[j]).Time)
+	})
+	for _, buildRun := range buildRuns[*limit:] {
+		if buildRun.Name == ib.Status.LastBuildRunRef {
+			continue
+		}
+		if err := r.Delete(ctx, buildRun); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to delete retained BuildRun %q for ImageBuild %q: %w", buildRun.Name, ib.Name, err)
+		}
+	}
+	return nil
+}
+
+func buildRunCompletionTime(br *shipwright.BuildRun) metav1.Time {
+	if br.Status.CompletionTime != nil {
+		return *br.Status.CompletionTime
+	}
+	return br.CreationTimestamp
 }

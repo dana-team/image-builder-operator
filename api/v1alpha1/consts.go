@@ -3,8 +3,16 @@ package v1alpha1
 // Label and annotation keys for resources managed by this API group.
 var (
 	LabelKeyParentImageBuild = GroupVersion.Group + "/parent-imagebuild"
-	LabelKeyOnCommitEnabled  = GroupVersion.Group + "/oncommit-enabled"
-	LabelKeyRebuildMode      = GroupVersion.Group + "/rebuild-mode"
+	LabelKeyOnPushEnabled    = GroupVersion.Group + "/onpush-enabled"
+)
 
-	AnnotationKeyLastBuildSpec = GroupVersion.Group + "/last-build-spec"
+// Annotation keys for resources managed by this API group.
+var (
+	// AnnotationKeyRebuildRequest stores one requested output tag.
+	AnnotationKeyRebuildRequest = GroupVersion.Group + "/rebuild-request"
+)
+
+const (
+	// MaxImageBuildRequests bounds accepted but uncompleted requests.
+	MaxImageBuildRequests = 100
 )
