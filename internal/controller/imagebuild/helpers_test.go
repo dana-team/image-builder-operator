@@ -20,6 +20,7 @@ import (
 const (
 	absentStrategyName   = "absent-strategy"
 	outputImageRepo      = "registry.example.com/team/app"
+	outputImageV123      = outputImageRepo + ":v1.2.3"
 	existingBuildRunName = "existing-br"
 )
 
@@ -46,8 +47,9 @@ func newReconciler(t *testing.T, objs ...client.Object) (*Reconciler, client.Cli
 		Build()
 
 	return &Reconciler{
-		Client: c,
-		Scheme: s,
+		Client:    c,
+		APIReader: c,
+		Scheme:    s,
 	}, c
 }
 
@@ -170,5 +172,8 @@ type errorStatusWriter struct {
 }
 
 func (w *errorStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-	return w.err
+	if ib, ok := obj.(*buildv1alpha1.ImageBuild); ok && ib.Status.BuildRef != "" {
+		return w.err
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 }

@@ -21,6 +21,16 @@ func (r *Reconciler) ensureBuild(
 	policy *buildv1alpha1.ImageBuildPolicy,
 	strategyName string,
 ) error {
+	return r.ensureBuildWithOwner(ctx, ib, ib, policy, strategyName)
+}
+
+func (r *Reconciler) ensureBuildWithOwner(
+	ctx context.Context,
+	owner *buildv1alpha1.ImageBuild,
+	config *buildv1alpha1.ImageBuild,
+	policy *buildv1alpha1.ImageBuildPolicy,
+	strategyName string,
+) error {
 	logger := log.FromContext(ctx)
 
 	clusterBuildStrategy := &shipwright.ClusterBuildStrategy{}
@@ -28,7 +38,8 @@ func (r *Reconciler) ensureBuild(
 		return fmt.Errorf("failed to get ClusterBuildStrategy %q: %w", strategyName, err)
 	}
 
-	desired := r.newBuild(ib, policy, strategyName)
+	desired := r.newBuild(config, policy, strategyName)
+	desired.Labels[buildv1alpha1.LabelKeyParentImageBuild] = owner.Name
 
 	actual := &shipwright.Build{
 		ObjectMeta: metav1.ObjectMeta{
@@ -38,7 +49,7 @@ func (r *Reconciler) ensureBuild(
 	}
 
 	op, err := controllerutil.CreateOrPatch(ctx, r.Client, actual, func() error {
-		if err := controllerutil.SetControllerReference(ib, actual, r.Scheme); err != nil {
+		if err := controllerutil.SetControllerReference(owner, actual, r.Scheme); err != nil {
 			return fmt.Errorf("failed to set controller reference on Build %q: %w", actual.Name, err)
 		}
 		if actual.Labels == nil {
@@ -106,6 +117,13 @@ func (r *Reconciler) newBuild(
 	build.Spec.Retention = newBuildRetention(resolveRetention(ib, policy))
 
 	return build
+}
+
+func strategyNameFor(policy *buildv1alpha1.ImageBuildPolicy, mode buildv1alpha1.ImageBuildFileMode) string {
+	if mode == buildv1alpha1.ImageBuildFileModePresent {
+		return policy.Spec.ClusterBuildStrategy.BuildFile.Present
+	}
+	return policy.Spec.ClusterBuildStrategy.BuildFile.Absent
 }
 
 func buildNameFor(ib *buildv1alpha1.ImageBuild) string {
